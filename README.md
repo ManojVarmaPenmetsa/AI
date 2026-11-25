@@ -144,11 +144,23 @@ The configured defaults are Pinecone index `fde-it-support-rag` and namespace `c
 python run.py
 ```
 
-The app starts on `http://127.0.0.1:8080` because the local runner uses `uvicorn` with port `8080`. The API health endpoint is `http://127.0.0.1:8080/api/health`, and interactive API documentation is available at `http://127.0.0.1:8080/docs`.
+The local runner starts on `http://127.0.0.1:8000`, matching the Google OAuth callback configured for local development. The API health endpoint is `http://127.0.0.1:8000/api/health`, and interactive API documentation is available at `http://127.0.0.1:8000/docs`.
+
+### Google sign-in (local development)
+
+The browser UI supports Google OIDC sign-in. Add `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, and `SESSION_SECRET` to the active environment file. `SESSION_SECRET` should be a random value with at least 32 characters; generate one locally with `python -c "import secrets; print(secrets.token_urlsafe(48))"`. Do not commit the resulting value.
+
+For the configured callback `http://localhost:8000/auth/google/callback`, add that exact URL to the OAuth client's authorized redirect URIs, then start the app:
+
+```powershell
+python run.py
+```
+
+Open `http://localhost:8000`, choose **Continue with Google**, and complete the Google sign-in. The UI should then show the signed-in user's name and a **Logout** button. `GET /api/auth/me` reports the current app session. The app stores users and hashed session identifiers in the existing conversation SQLite database. The browser's short-lived signed OAuth transaction cookie contains only OIDC state/nonce/PKCE data; Google tokens are not retained. Local HTTP is allowed only for localhost; use HTTPS for deployed callbacks and set `APP_ENV=production` so cookies are marked Secure.
 
 Conversations are stored in `CONVERSATION_DB_PATH` (default `data/conversations.db`). The LangGraph checkpointer and the conversation ownership registry share this database connection, while audit records remain in `AUDIT_DB_PATH`. SQLite is suitable for local development and a single host with durable disk storage. Before scaling to multiple app replicas, move the checkpointer, ownership registry, audit records, and document registry to shared managed database storage. This app currently configures SQLite for these stores.
 
-If you prefer the more common port 8000, change the port in `run.py` or launch the app directly with `uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload`.
+To run the local app on port 8080 instead, launch `uvicorn app.main:app --host 127.0.0.1 --port 8080 --reload` directly. Use the callback URL and browser origin configured for that run.
 
 ## Deployment
 

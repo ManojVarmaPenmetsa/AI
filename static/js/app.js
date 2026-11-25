@@ -8,6 +8,36 @@ let conversationId = null;
 let conversationReady = Promise.resolve();
 let isSending = false;
 
+async function loadAuthenticationStatus(){
+  const controls=document.getElementById('authControls');
+  if(!controls)return;
+  const showLogin=()=>{
+    controls.replaceChildren();
+    const link=document.createElement('a');
+    link.className='auth-link'; link.href='/auth/google/login'; link.textContent='Continue with Google';
+    controls.appendChild(link);
+  };
+  try{
+    const response=await fetch('/api/auth/me',{credentials:'same-origin',cache:'no-store'});
+    const data=await response.json();
+    if(!response.ok||!data.authenticated||!data.user){showLogin();return;}
+    controls.replaceChildren();
+    const name=document.createElement('span');
+    name.className='auth-user'; name.textContent=data.user.name||data.user.email||'Signed in';
+    name.title=data.user.email||'';
+    const form=document.createElement('form');
+    form.method='post'; form.action='/auth/logout';
+    const button=document.createElement('button');
+    button.className='auth-logout'; button.type='submit'; button.textContent='Logout';
+    form.appendChild(button);
+    controls.append(name,form);
+  }catch{
+    showLogin();
+  }
+}
+
+loadAuthenticationStatus();
+
 function escapeHtml(s=''){return s.replace(/[&<>'"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));}
 function formatText(s=''){return escapeHtml(s).replace(/\n/g,'<br>');}
 async function readApiResponse(res){

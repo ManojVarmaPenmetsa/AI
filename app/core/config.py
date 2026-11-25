@@ -11,6 +11,11 @@ class Settings(BaseSettings):
     app_name: str = "Agentic RAG"
     app_env: str = "development"
 
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    google_redirect_uri: str = "http://localhost:8000/auth/google/callback"
+    session_secret: str = ""
+
     openrouter_api_key: str = ""
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
     openrouter_model: str = "nvidia/nemotron-3.5-lightning:free"

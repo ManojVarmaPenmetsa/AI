@@ -625,6 +625,12 @@ body { color: var(--text); background: #0b1120; }
 .topbar > div { display: flex; align-items: center; font-weight: 650; letter-spacing: -.01em; }
 .topbar-note { color: #8493ac; font-size: 11px; }
 .topbar-note span { display: inline-grid; width: 19px; height: 19px; margin-right: 5px; place-items: center; border: 1px solid var(--line); border-radius: 6px; color: #b5c5dc; }
+.auth-controls { display: flex; align-items: center; gap: 12px; font-size: 12px; white-space: nowrap; }
+.auth-link { color: #d4f4e8; text-decoration: none; }
+.auth-link:hover { text-decoration: underline; }
+.auth-user { max-width: 180px; overflow: hidden; color: #c5d0e1; text-overflow: ellipsis; }
+.auth-logout { padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; color: #c5d0e1; background: rgba(132, 157, 198, .08); cursor: pointer; font: inherit; }
+.auth-logout:hover { color: white; background: rgba(132, 157, 198, .16); }
 .status-dot { background: var(--accent-strong); box-shadow: 0 0 14px rgba(97, 217, 174, .4); }
 .chat-area { width: 100%; max-width: 1020px; margin: 0 auto; padding: 44px clamp(20px, 5vw, 66px) 30px; scroll-behavior: smooth; }
 .message { gap: 12px; margin-bottom: 22px; animation: message-in .22s ease-out both; }
