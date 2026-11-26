@@ -7,7 +7,18 @@
   <link rel="stylesheet" href="/static/css/style.css" />
 </head>
 <body>
-  <div class="shell">
+  <main id="authLoading" class="auth-state" role="status" aria-live="polite">
+    <section class="auth-card"><span class="brand-badge">NOVACORE · IT</span><h1>Checking your sign-in…</h1><p class="muted">Please wait while we verify your session.</p></section>
+  </main>
+  <main id="loginGate" class="auth-state hidden">
+    <section class="auth-card">
+      <span class="brand-badge">NOVACORE · IT</span>
+      <h1>Sign in to use the IT Support Copilot</h1>
+      <p class="muted">Continue with your Google account to access company IT support.</p>
+      <a class="google-login-btn" href="/auth/google/login">Continue with Google</a>
+    </section>
+  </main>
+  <div id="appShell" class="shell hidden">
     <aside class="sidebar">
       <div>
         <div class="brand-row"><div class="brand-mark" aria-hidden="true">N</div><div><div class="brand-badge">NOVACORE · IT</div><span class="brand-caption">Support workspace</span></div></div>
@@ -27,8 +38,8 @@
 
       <nav class="sidebar-actions" aria-label="Workspace actions">
         <button id="newConversation" class="secondary-btn" aria-label="New conversation"><span aria-hidden="true">＋</span> New conversation</button>
-        <button id="openUpload" class="secondary-btn" aria-label="Add company document"><span aria-hidden="true">↥</span> Add company document</button>
-        <button id="openAudit" class="secondary-btn" aria-label="Open audit dashboard"><span aria-hidden="true">▤</span> Audit dashboard</button>
+        <button id="openUpload" class="secondary-btn admin-only role-hidden" aria-label="Add company document"><span aria-hidden="true">↥</span> Add company document</button>
+        <button id="openAudit" class="secondary-btn admin-only role-hidden" aria-label="Open audit dashboard"><span aria-hidden="true">▤</span> Audit dashboard</button>
       </nav>
     </aside>
 
@@ -44,7 +55,7 @@
         </section>
       </header>
 
-      <section id="auditDashboard" class="dashboard hidden" aria-label="Audit dashboard">
+      <section id="auditDashboard" class="dashboard hidden admin-only role-hidden" aria-label="Audit dashboard">
         <div class="dashboard-heading">
           <div>
             <span class="eyebrow">ADMINISTRATION</span>
@@ -55,12 +66,8 @@
         </div>
 
         <div class="dashboard-auth">
-          <div>
-            <label for="auditAdminKey">Admin API key</label>
-            <input id="auditAdminKey" type="password" autocomplete="off" placeholder="Enter admin key to load audit data" />
-          </div>
           <button id="loadAudit" class="send-btn">Load dashboard</button>
-          <span id="auditStatus" class="audit-status" role="status" aria-live="polite">Enter the admin key to load live audit data.</span>
+          <span id="auditStatus" class="audit-status" role="status" aria-live="polite">Load live audit data.</span>
         </div>
 
         <form id="auditFilters" class="audit-filters">
@@ -160,16 +167,28 @@
     </aside>
   </div>
 
-  <div id="uploadModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="uploadTitle">
+  <div id="uploadModal" class="modal hidden admin-only role-hidden" role="dialog" aria-modal="true" aria-labelledby="uploadTitle">
     <div class="modal-card">
       <div class="modal-head"><h2 id="uploadTitle">Add a company document</h2><button id="closeUpload" type="button" aria-label="Close upload dialog">×</button></div>
       <p class="muted">Upload PDF, TXT, Markdown, or DOCX. The document is chunked, embedded, and indexed into Pinecone.</p>
-      <label class="field-label" for="adminKey">Admin API key</label>
-      <input id="adminKey" type="password" autocomplete="current-password" placeholder="Enter your admin key" />
       <label class="field-label" for="fileInput">Document file</label>
       <input id="fileInput" type="file" accept=".pdf,.txt,.md,.docx" />
+      <label class="field-label" for="documentDisplayName">Document display name (optional)</label>
+      <input id="documentDisplayName" type="text" maxlength="160" placeholder="Example: Cold Storage Alert" />
+      <label class="field-label" for="documentAccess">Document access</label>
+      <select id="documentAccess" class="audit-filter">
+        <option value="">Keep current classification; new documents default to pending review</option>
+        <option value="shared">All authenticated users</option>
+        <option value="admin_only">Administrators only</option>
+        <option value="pending_review">Pending review — not searchable</option>
+      </select>
       <button id="uploadBtn" type="button" class="send-btn full">Index document</button>
       <div id="uploadStatus" class="upload-status" role="status" aria-live="polite"></div>
+      <section class="document-review" aria-labelledby="documentReviewTitle">
+        <h3 id="documentReviewTitle">Document access review</h3>
+        <p class="muted">Pending documents are excluded from search until classified.</p>
+        <div id="adminDocuments" class="document-review-list" aria-live="polite"></div>
+      </section>
     </div>
   </div>
 

@@ -7,21 +7,26 @@ const conversationStorageKey = 'agentic-rag-conversation-id';
 let conversationId = null;
 let conversationReady = Promise.resolve();
 let isSending = false;
+let isAuthenticated = false;
+let currentRole = null;
 
 async function loadAuthenticationStatus(){
   const controls=document.getElementById('authControls');
-  if(!controls)return;
+  const shell=document.getElementById('appShell');
+  const loading=document.getElementById('authLoading');
+  const loginGate=document.getElementById('loginGate');
   const showLogin=()=>{
-    controls.replaceChildren();
-    const link=document.createElement('a');
-    link.className='auth-link'; link.href='/auth/google/login'; link.textContent='Continue with Google';
-    controls.appendChild(link);
+    isAuthenticated=false;
+    shell.classList.add('hidden');
+    loading.classList.add('hidden');
+    loginGate.classList.remove('hidden');
   };
   try{
     const response=await fetch('/api/auth/me',{credentials:'same-origin',cache:'no-store'});
     const data=await response.json();
     if(!response.ok||!data.authenticated||!data.user){showLogin();return;}
     controls.replaceChildren();
+    currentRole=data.user.role==='admin'?'admin':'user';
     const name=document.createElement('span');
     name.className='auth-user'; name.textContent=data.user.name||data.user.email||'Signed in';
     name.title=data.user.email||'';
@@ -30,16 +35,34 @@ async function loadAuthenticationStatus(){
     const button=document.createElement('button');
     button.className='auth-logout'; button.type='submit'; button.textContent='Logout';
     form.appendChild(button);
-    controls.append(name,form);
+    controls.append(name);
+    if(currentRole==='admin'){
+      const badge=document.createElement('span');
+      badge.className='auth-role'; badge.textContent='Admin';
+      controls.appendChild(badge);
+      document.querySelectorAll('.admin-only').forEach(element=>element.classList.remove('role-hidden'));
+    }
+    controls.appendChild(form);
+    isAuthenticated=true;
+    loginGate.classList.add('hidden');
+    loading.classList.add('hidden');
+    shell.classList.remove('hidden');
+    conversationReady=resumeConversation().catch(e=>addMessage('assistant',`Error: ${e.message}`));
   }catch{
     showLogin();
   }
 }
 
-loadAuthenticationStatus();
-
 function escapeHtml(s=''){return s.replace(/[&<>'"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));}
 function formatText(s=''){return escapeHtml(s).replace(/\n/g,'<br>');}
+function safeCitationUrl(value=''){
+  if(typeof value!=='string'||!value||/[\u0000-\u0020\u007f\\]/.test(value)||/%(?![0-9a-fA-F]{2})/.test(value))return '';
+  try{
+    const url=new URL(value);
+    if(!['http:','https:'].includes(url.protocol)||!url.hostname||url.username||url.password)return '';
+    return url.href;
+  }catch{return '';}
+}
 async function readApiResponse(res){
   const contentType=(res.headers.get('content-type')||'').toLowerCase();
   if(contentType.includes('application/json')){
@@ -55,13 +78,29 @@ function apiError(res,data,fallback='Request failed'){
 }
 function addMessage(role, text, source='', citations=[]){
   const wrap=document.createElement('div'); wrap.className=`message ${role}`;
-  const citeHtml=citations.length?`<div class="citations"><strong>Sources</strong><br>${citations.map(c=>`${c.url?`<a href="${escapeHtml(c.url)}" target="_blank" rel="noopener">${escapeHtml(c.title)}</a>`:escapeHtml(c.title)}${c.excerpt?`<blockquote>${escapeHtml(c.excerpt)}</blockquote>`:''}`).join('<br>')}</div>`:'';
-  wrap.innerHTML=`<div class="avatar">${role==='assistant'?'AI':'You'}</div><div class="bubble">${formatText(text)}${source?`<div class="answer-source">Source: ${escapeHtml(source)}</div>`:''}${citeHtml}</div>`;
+  const avatar=document.createElement('div'); avatar.className='avatar'; avatar.textContent=role==='assistant'?'AI':'You';
+  const bubble=document.createElement('div'); bubble.className='bubble';
+  bubble.innerHTML=`${formatText(text)}${source?`<div class="answer-source">Source: ${escapeHtml(source)}</div>`:''}`;
+  if(Array.isArray(citations)&&citations.length){
+    const section=document.createElement('div'); section.className='citations';
+    const heading=document.createElement('strong'); heading.textContent='Sources'; section.appendChild(heading); section.appendChild(document.createElement('br'));
+    citations.forEach((citation,index)=>{
+      if(index)section.appendChild(document.createElement('br'));
+      const title=String(citation?.title||citation?.url||'Source');
+      const url=safeCitationUrl(citation?.url);
+      if(url){const link=document.createElement('a'); link.href=url; link.target='_blank'; link.rel='noopener noreferrer'; link.textContent=title; section.appendChild(link);}
+      else{const label=document.createElement('span'); label.textContent=title; section.appendChild(label);}
+      if(citation?.excerpt){const excerpt=document.createElement('blockquote'); excerpt.textContent=String(citation.excerpt); section.appendChild(excerpt);}
+    });
+    bubble.appendChild(section);
+  }
+  wrap.append(avatar,bubble);
   chat.appendChild(wrap); chat.scrollTop=chat.scrollHeight;
 }
 function renderTrace(items=[]){trace.innerHTML=items.length?items.map(x=>`<div class="trace-item">${escapeHtml(x)}</div>`).join(''):'<div class="empty">No trace.</div>';}
 function showWelcome(){chat.innerHTML='';addMessage('assistant','How can I help with IT support? Try an IT support question or ask about current vendor information.');}
 async function createConversation(){
+  if(!isAuthenticated) throw new Error('Sign in to start a conversation.');
   const res=await fetch('/api/conversations',{method:'POST'}); const data=await readApiResponse(res);
   if(!res.ok) throw apiError(res,data,'Could not start a conversation');
   conversationId=data.conversation_id; localStorage.setItem(conversationStorageKey,conversationId);
@@ -71,13 +110,14 @@ async function resumeConversation(){
   const saved=localStorage.getItem(conversationStorageKey);
   if(!saved){await createConversation();return;}
   const res=await fetch(`/api/conversations/${encodeURIComponent(saved)}`);
-  if(res.status===404){localStorage.removeItem(conversationStorageKey);await createConversation();return;}
+  if(res.status===403||res.status===404){localStorage.removeItem(conversationStorageKey);await createConversation();return;}
   const data=await readApiResponse(res);
   if(!res.ok) throw apiError(res,data,'Could not resume the conversation');
   conversationId=data.conversation_id; chat.innerHTML='';
   if(!data.messages.length) showWelcome(); else data.messages.forEach(m=>addMessage(m.role,m.content));
 }
 async function askAgent(q){
+  if(!isAuthenticated)return;
   await conversationReady;
   if(isSending) return;
   isSending=true;
@@ -103,32 +143,80 @@ question.addEventListener('keydown',event=>{if(event.key==='Enter'&&!event.shift
 question.addEventListener('input',()=>{question.style.height='auto';question.style.height=`${Math.min(question.scrollHeight,180)}px`;});
 document.querySelectorAll('.example').forEach(b=>b.addEventListener('click',()=>askAgent(b.textContent.trim())));
 document.getElementById('newConversation').addEventListener('click',async()=>{
+  if(!isAuthenticated)return;
   await conversationReady;
   try{await createConversation();}catch(e){addMessage('assistant',`Error: ${e.message}`);}
 });
-conversationReady=resumeConversation().catch(e=>addMessage('assistant',`Error: ${e.message}`));
-
 const modal=document.getElementById('uploadModal');
 const openUploadButton=document.getElementById('openUpload');
 function closeUploadDialog(){modal.classList.add('hidden');openUploadButton.focus();}
-openUploadButton.onclick=()=>{modal.classList.remove('hidden');document.getElementById('adminKey').focus();};
+openUploadButton.onclick=()=>{if(currentRole!=='admin')return; modal.classList.remove('hidden');document.getElementById('fileInput').focus();loadAdminDocuments();};
 document.getElementById('closeUpload').onclick=closeUploadDialog;
 modal.addEventListener('click',event=>{if(event.target===modal)closeUploadDialog();});
 document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!modal.classList.contains('hidden'))closeUploadDialog();});
+const accessLevelLabels={shared:'All authenticated users',admin_only:'Administrators only',pending_review:'Pending review — not searchable'};
+async function loadAdminDocuments(){
+  if(currentRole!=='admin')return;
+  const list=document.getElementById('adminDocuments');
+  list.replaceChildren();
+  try{
+    const response=await fetch('/api/admin/documents',{credentials:'same-origin',cache:'no-store'});
+    const data=await readApiResponse(response);
+    if(!response.ok)throw apiError(response,data,'Could not load documents');
+    if(!data.documents?.length){list.textContent='No registered documents.';return;}
+    data.documents.forEach(doc=>{
+      const row=document.createElement('div'); row.className='document-review-row';
+      const name=document.createElement('strong'); name.textContent=doc.display_name||doc.source_filename;
+      const original=document.createElement('small'); original.className='muted'; original.textContent=doc.source_filename;
+      const nameInput=document.createElement('input'); nameInput.type='text'; nameInput.maxLength=160; nameInput.value=doc.display_name||doc.source_filename; nameInput.setAttribute('aria-label','Document display name');
+      const saveName=document.createElement('button'); saveName.type='button'; saveName.className='secondary-btn'; saveName.textContent='Save name';
+      const select=document.createElement('select'); select.className='audit-filter';
+      Object.entries(accessLevelLabels).forEach(([value,label])=>{const option=document.createElement('option');option.value=value;option.textContent=label;select.appendChild(option);});
+      select.value=accessLevelLabels[doc.access_level]?doc.access_level:'pending_review';
+      const save=document.createElement('button'); save.type='button'; save.className='secondary-btn'; save.textContent='Save access';
+      const status=document.createElement('span'); status.className='muted'; status.textContent=doc.active_generation_id?'Active':'Not indexed';
+      save.onclick=async()=>{
+        save.disabled=true; status.textContent='Updating...';
+        try{
+          const updated=await fetch(`/api/admin/documents/${encodeURIComponent(doc.document_id)}/access-level`,{method:'PATCH',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({access_level:select.value})});
+          const body=await readApiResponse(updated); if(!updated.ok)throw apiError(updated,body,'Could not update access');
+          status.textContent=`Saved: ${accessLevelLabels[body.access_level]}`;
+        }catch(error){status.textContent=`Update failed: ${error.message}`;}
+        finally{save.disabled=false;}
+      };
+      saveName.onclick=async()=>{
+        saveName.disabled=true; status.textContent='Saving name...';
+        try{
+          const updated=await fetch(`/api/admin/documents/${encodeURIComponent(doc.document_id)}/display-name`,{method:'PATCH',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({display_name:nameInput.value})});
+          const body=await readApiResponse(updated); if(!updated.ok)throw apiError(updated,body,'Could not update name');
+          name.textContent=body.display_name; status.textContent='Name saved';
+        }catch(error){status.textContent=`Name update failed: ${error.message}`;}
+        finally{saveName.disabled=false;}
+      };
+      row.append(name,original,nameInput,saveName,select,save,status); list.appendChild(row);
+    });
+  }catch(error){list.textContent=`Could not load documents: ${error.message}`;}
+}
 document.getElementById('uploadBtn').onclick=async()=>{
-  const file=document.getElementById('fileInput').files[0]; const key=document.getElementById('adminKey').value; const status=document.getElementById('uploadStatus');
+  if(currentRole!=='admin')return;
+  const file=document.getElementById('fileInput').files[0]; const status=document.getElementById('uploadStatus');
   if(!file){status.textContent='Choose a file first.'; return;}
   const button=document.getElementById('uploadBtn');
   button.disabled=true; button.textContent='Indexing...'; status.textContent=`Preparing ${file.name} for indexing...`;
   const fd=new FormData(); fd.append('file',file);
+  const displayName=document.getElementById('documentDisplayName').value.trim();
+  if(displayName)fd.append('display_name',displayName);
+  const selectedAccess=document.getElementById('documentAccess').value;
+  if(selectedAccess)fd.append('access_level',selectedAccess);
   try{
-    const r=await fetch('/api/ingest',{method:'POST',headers:{'X-Admin-Key':key},body:fd});
+    const r=await fetch('/api/ingest',{method:'POST',credentials:'same-origin',body:fd});
     const d=await r.json(); if(!r.ok) throw new Error(typeof d.detail==='string'?d.detail:JSON.stringify(d.detail||'Upload failed'));
     const warningText=d.warnings?.length?`\nWarnings: ${d.warnings.join(' ')}`:'';
     const visionStatus=d.vision_analysis_status||d.vision_status||'unknown';
     const visionLabel={completed:'complete',partial:'partial',failed:'failed',not_configured:'not configured',not_needed:'not needed'}[visionStatus]||visionStatus;
     const textLabel=d.text_ocr_index_status==='completed'?`${d.text_ocr_chunks} text/OCR chunk(s) indexed`:'no text/OCR chunks';
-    status.textContent=`Indexed ${d.file}: ${d.chunks} chunks from ${d.pages} page(s). Searchable content indexing: ${d.document_index_status||'completed'}. ${textLabel}. Visual analysis: ${visionLabel}.${warningText}`;
+    status.textContent=`Indexed ${d.file}: ${d.chunks} chunks from ${d.pages} page(s). Access: ${accessLevelLabels[d.access_level]||'Pending review'}. Searchable content indexing: ${d.document_index_status||'completed'}. ${textLabel}. Visual analysis: ${visionLabel}.${warningText}`;
+    await loadAdminDocuments();
   }catch(e){status.textContent=`Upload failed: ${e.message}`;}
   finally{button.disabled=false; button.textContent='Index document';}
 };
@@ -136,8 +224,6 @@ document.getElementById('uploadBtn').onclick=async()=>{
 const auditDashboard=document.getElementById('auditDashboard');
 const chatArea=document.getElementById('chat');
 const composerWrap=document.querySelector('.composer-wrap');
-const auditKeyInput=document.getElementById('auditAdminKey');
-const uploadKeyInput=document.getElementById('adminKey');
 const auditStatus=document.getElementById('auditStatus');
 const requestRows=document.getElementById('requestRows');
 const ingestionRows=document.getElementById('ingestionRows');
@@ -180,11 +266,11 @@ function queryString(values){
   Object.entries(values).forEach(([key,value])=>{if(value!==undefined&&value!==null&&value!=='')query.set(key,value);});
   return query.toString();
 }
-async function auditGet(path,key){
-  const response=await fetch(path,{headers:{'X-Admin-Key':key}});
+async function auditGet(path){
+  const response=await fetch(path,{credentials:'same-origin'});
   const body=await response.json().catch(()=>({}));
   if(!response.ok){
-    const message=typeof body.detail==='string'?body.detail:(response.status===401?'Admin key was not accepted.':'Audit data could not be loaded.');
+    const message=typeof body.detail==='string'?body.detail:(response.status===403?'Administrator access is required.':'Audit data could not be loaded.');
     throw new Error(message);
   }
   return body;
@@ -268,8 +354,7 @@ function renderRequestDetail(item){
     ${item.error_category?`<strong>Error category:</strong> ${escapeHtml(item.error_category)}`:''}`;
 }
 async function loadAuditDashboard(){
-  const key=auditKeyInput.value.trim();
-  if(!key){showAuditStatus('Enter the admin key to load live audit data.','error');return;}
+  if(currentRole!=='admin')return;
   showAuditStatus('Loading audit records…');
   document.getElementById('loadAudit').disabled=true;
   const base=auditFilters();
@@ -277,10 +362,10 @@ async function loadAuditDashboard(){
   const ingestionParams={...auditDateBounds(),limit:25,offset:0};
   try{
     const [metrics,requests,ingestion,recentFailedRequests]=await Promise.all([
-      auditGet(`/api/admin/audit/metrics?${queryString(base)}`,key),
-      auditGet(`/api/admin/audit?${queryString(requestParams)}`,key),
-      auditGet(`/api/admin/audit/ingestion?${queryString(ingestionParams)}`,key),
-      auditGet(`/api/admin/audit?${queryString({...auditDateBounds(),selected_route:base.selected_route,outcome:'failed',limit:8,offset:0})}`,key),
+      auditGet(`/api/admin/audit/metrics?${queryString(base)}`),
+      auditGet(`/api/admin/audit?${queryString(requestParams)}`),
+      auditGet(`/api/admin/audit/ingestion?${queryString(ingestionParams)}`),
+      auditGet(`/api/admin/audit?${queryString({...auditDateBounds(),selected_route:base.selected_route,outcome:'failed',limit:8,offset:0})}`),
     ]);
     renderMetrics(metrics);renderRequests(requests);renderIngestion(ingestion);renderRecentErrors(recentFailedRequests.items||[]);
     showAuditStatus(`Updated from backend at ${new Date().toLocaleTimeString()}.`,'success');
@@ -294,8 +379,8 @@ async function loadAuditDashboard(){
   }finally{document.getElementById('loadAudit').disabled=false;}
 }
 function openAuditDashboard(){
+  if(currentRole!=='admin')return;
   chatArea.classList.add('hidden');composerWrap.classList.add('hidden');auditDashboard.classList.remove('hidden');
-  if(uploadKeyInput.value&&!auditKeyInput.value)auditKeyInput.value=uploadKeyInput.value;
 }
 function closeAuditDashboard(){auditDashboard.classList.add('hidden');chatArea.classList.remove('hidden');composerWrap.classList.remove('hidden');}
 document.getElementById('openAudit').addEventListener('click',openAuditDashboard);
@@ -312,5 +397,4 @@ requestRows.addEventListener('click',event=>{
   const button=event.target.closest('.request-detail-button');
   if(button)renderRequestDetail(currentAuditItems[Number(button.dataset.index)]);
 });
-auditKeyInput.addEventListener('input',()=>{uploadKeyInput.value=auditKeyInput.value;});
-uploadKeyInput.addEventListener('input',()=>{auditKeyInput.value=uploadKeyInput.value;});
+loadAuthenticationStatus();

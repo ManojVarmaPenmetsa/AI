@@ -105,9 +105,11 @@ class DocumentReplacementTests(unittest.TestCase):
         return [chunk.metadata["chunk_id"] for chunk in chunks]
 
     def _document_id(self, filename="manual.pdf", **kwargs):
-        return self.registry.resolve_document(
+        document_id = self.registry.resolve_document(
             filename, legacy_id=hashlib.sha256(filename.casefold().encode()).hexdigest(), **kwargs
         )
+        self.registry.set_access_level(document_id, "shared")
+        return document_id
 
     def _replace(self, document_id):
         return replace_document(
@@ -134,6 +136,24 @@ class DocumentReplacementTests(unittest.TestCase):
             {meta["generation_id"] for meta in self.store.records.values()},
             {second["generation_id"]},
         )
+
+    def test_replacement_preserves_access_and_all_chunks_share_generation_classification(self):
+        document_id = self._document_id()
+        self.registry.set_display_name(document_id, "Support Policy")
+        first = replace_document(
+            self.registry,
+            self.path,
+            "manual.pdf",
+            self.pdf_bytes,
+            document_id,
+            access_level="admin_only",
+        )
+        self.assertTrue(all(chunk.metadata["access_level"] == "admin_only" for chunk in first["chunks"]))
+        second = self._replace(document_id)
+        self.assertEqual(self.registry.get_document(document_id)["access_level"], "admin_only")
+        self.assertEqual(self.registry.get_document(document_id)["display_name"], "Support Policy")
+        self.assertTrue(all(chunk.metadata["access_level"] == "admin_only" for chunk in second["chunks"]))
+        self.assertEqual({chunk.metadata["generation_id"] for chunk in second["chunks"]}, {second["generation_id"]})
 
     def test_changed_ocr_or_vision_output_for_same_bytes_replaces_prior_chunks(self):
         document_id = self._document_id()
@@ -251,6 +271,8 @@ class DocumentReplacementTests(unittest.TestCase):
         first = self._replace(document_id)
         incomplete = self.registry.begin_generation(document_id, "different-version")
         self.registry.set_generation_status(incomplete, "upsert_failed")
+        unknown_document = self._document_id("unknown.pdf")
+        unknown_generation = "not-registered-generation"
         second = self._replace(document_id)
         filter_value = self.registry.active_generation_filter()
         active_clause = next(
@@ -260,29 +282,94 @@ class DocumentReplacementTests(unittest.TestCase):
         self.assertEqual(active_clause["$and"][1]["generation_id"], second["generation_id"])
         self.assertNotIn(first["generation_id"], str(filter_value))
         self.assertNotIn(incomplete, str(filter_value))
+        self.assertNotIn(unknown_document, str(filter_value))
+        self.assertNotIn(unknown_generation, str(filter_value))
 
-    def test_legacy_vectors_without_generation_metadata_remain_searchable(self):
-        legacy_id = self._document_id()
-        filter_before = self.registry.active_generation_filter()
-        self.assertEqual(filter_before, {"$or": [{"generation_id": {"$exists": False}}]})
-        self._replace(legacy_id)
-        filter_after = self.registry.active_generation_filter()
-        self.assertIn("'$exists': False", str(filter_after))
-        self.assertIn(legacy_id, str(filter_after))
-        self.assertIn("'$nin'", str(filter_after))
-
-    def test_deleted_document_tombstone_excludes_late_legacy_vectors(self):
+    def test_empty_registry_excludes_legacy_and_unknown_generation_vectors(self):
         document_id = self._document_id()
-        self._replace(document_id)
+        filter_value = self.registry.active_generation_filter()
+        self.assertIsNone(filter_value)
+
+    def test_deleted_document_and_unknown_generations_are_excluded(self):
+        document_id = self._document_id()
+        active = self._replace(document_id)
         self.registry.mark_deleted(document_id)
         filter_value = self.registry.active_generation_filter()
-        self.assertEqual(
-            filter_value["$or"][0]["$and"],
-            [
-                {"generation_id": {"$exists": False}},
-                {"document_id": {"$nin": [document_id]}},
-            ],
+        self.assertIsNone(filter_value)
+        self.assertNotIn(document_id, str(filter_value))
+        self.assertNotIn(active["generation_id"], str(filter_value))
+
+    def test_new_generation_is_only_retrievable_after_activation(self):
+        document_id = self._document_id()
+        first = self._replace(document_id)
+        second_generation = self.registry.begin_generation(document_id, "new-version")
+        self.registry.set_generation_status(
+            second_generation, "upserted", chunk_ids=["new-chunk"]
         )
+        before_activation = self.registry.active_generation_filter()
+        self.assertIn(first["generation_id"], str(before_activation))
+        self.assertNotIn(second_generation, str(before_activation))
+
+        self.registry.activate_generation(document_id, second_generation, ["new-chunk"])
+        after_activation = self.registry.active_generation_filter()
+        self.assertIn(second_generation, str(after_activation))
+        self.assertNotIn(first["generation_id"], str(after_activation))
+
+    def test_vector_index_requires_complete_lifecycle_metadata(self):
+        valid = Document(
+            page_content="valid chunk",
+            metadata={
+                "chunk_id": "chunk-1",
+                "document_id": "doc-1",
+                "generation_id": "gen-1",
+                "source_filename": "guide.pdf",
+                "access_level": "shared",
+                "page": 2,
+            },
+        )
+        vectorstore._validate_chunk_metadata([valid])
+        self.assertEqual(valid.metadata["page_number"], 2)
+
+        with patch.object(
+            vectorstore,
+            "get_vectorstore",
+            side_effect=AssertionError("invalid chunks must be rejected before indexing"),
+        ):
+            for missing in ("document_id", "generation_id", "source_filename"):
+                metadata = dict(valid.metadata)
+                metadata.pop(missing)
+                with self.subTest(missing=missing):
+                    with self.assertRaisesRegex(ValueError, f"required {missing} metadata"):
+                        vectorstore.add_documents([
+                            Document(page_content="invalid", metadata=metadata)
+                        ])
+
+    def test_upsert_fetch_verification_checks_vector_metadata(self):
+        chunk = Document(
+            page_content="verified chunk",
+            metadata={
+                "chunk_id": "chunk-verify",
+                "document_id": "doc-verify",
+                "generation_id": "gen-verify",
+                "source_filename": "verify.pdf",
+                "access_level": "shared",
+                "page_number": 1,
+            },
+        )
+
+        class FakeIndex:
+            def fetch(self, *, ids, namespace):
+                self.namespace = namespace
+                return {"vectors": {chunk_id: {"metadata": dict(chunk.metadata)} for chunk_id in ids}}
+
+        class FakeStore:
+            index = FakeIndex()
+
+            def add_documents(self, documents, ids):
+                return ids
+
+        with patch.object(vectorstore, "get_vectorstore", return_value=FakeStore()):
+            self.assertEqual(vectorstore.upsert_generation_documents([chunk]), ["chunk-verify"])
 
 
 if __name__ == "__main__":

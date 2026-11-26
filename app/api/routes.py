@@ -1,14 +1,14 @@
-import secrets
 import re
 import logging
 from time import perf_counter
 from urllib.parse import urlsplit, urlunsplit
 from pathlib import Path
 
-from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Header, Request, Response, Query
+from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Request, Query, Depends
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 from app.core.config import get_settings
+from app.api.auth import require_admin_user, require_authenticated_user
 from app.rag.workflow import ask
 from app.rag.openrouter_errors import classify_openrouter_failure, http_retry_after
 from app.rag.vectorstore import (
@@ -19,14 +19,21 @@ from app.services.ingestion import (
     stable_document_id,
     SUPPORTED,
 )
-from app.services.document_registry import AmbiguousDocumentError
-from app.services.document_replacement import ReplacementError, replace_document
+from app.services.document_registry import (
+    AmbiguousDocumentError,
+    access_control_lock,
+    validate_access_level,
+)
+from app.services.document_replacement import (
+    ReplacementError,
+    change_document_access_level,
+    replace_document,
+)
 from app.services import audit as audit_service
 from app.services.audit import write_audit, write_ingestion_audit
 from app.services.conversations import (
     create_conversation,
-    new_owner_token,
-    owns_conversation,
+    conversation_user_id,
     read_messages,
 )
 
@@ -39,7 +46,12 @@ class ChatRequest(BaseModel):
     conversation_id: str | None = None
 
 
-OWNER_COOKIE = "conversation_owner"
+class DocumentAccessUpdate(BaseModel):
+    access_level: str
+
+
+class DocumentDisplayNameUpdate(BaseModel):
+    display_name: str = Field(min_length=1, max_length=160)
 
 
 async def _audit_ingestion_safely(
@@ -81,15 +93,58 @@ def _safe_trace(trace: list[str]) -> list[str]:
     return ["Query rewrite" if item.startswith("Query rewrite") else item for item in trace]
 
 
+_INVALID_URL_CHARACTERS = re.compile(r"[\x00-\x20\x7f\\]")
+_INVALID_PERCENT_ESCAPE = re.compile(r"%(?![0-9a-fA-F]{2})")
+
+
+def _safe_citation_url(value: object) -> str:
+    """Return an absolute HTTP(S) URL, or an empty string for unsafe input."""
+    if not isinstance(value, str) or not value or _INVALID_URL_CHARACTERS.search(value):
+        return ""
+    if _INVALID_PERCENT_ESCAPE.search(value):
+        return ""
+    try:
+        parts = urlsplit(value)
+        hostname = parts.hostname
+        # Accessing .port validates numeric syntax and the allowed port range.
+        parts.port
+        if (
+            parts.scheme.lower() not in {"http", "https"}
+            or not parts.netloc
+            or not hostname
+            or parts.username is not None
+            or parts.password is not None
+        ):
+            return ""
+    except (TypeError, ValueError):
+        return ""
+    return value
+
+
+def _safe_chat_citations(citations: object) -> list[dict]:
+    """Keep citation text while removing URLs that cannot safely be linked."""
+    if not isinstance(citations, list):
+        return []
+    safe = []
+    for citation in citations:
+        if not isinstance(citation, dict):
+            continue
+        item = dict(citation)
+        item["url"] = _safe_citation_url(item.get("url"))
+        safe.append(item)
+    return safe
+
+
 def _safe_web_references(citations: list[dict]) -> list[dict[str, str]]:
     references = []
     for citation in citations:
         if not isinstance(citation, dict) or citation.get("type") != "web" or not citation.get("url"):
             continue
+        safe_url = _safe_citation_url(citation["url"])
+        if not safe_url:
+            continue
         try:
-            parts = urlsplit(str(citation["url"]))
-            if parts.scheme not in {"http", "https"} or not parts.hostname:
-                continue
+            parts = urlsplit(safe_url)
             host = parts.hostname
             if parts.port:
                 host += f":{parts.port}"
@@ -103,32 +158,6 @@ def _safe_web_references(citations: list[dict]) -> list[dict[str, str]]:
     return references
 
 
-def _require_admin(x_admin_key: str) -> None:
-    if not settings.admin_api_key:
-        raise HTTPException(status_code=503, detail="Audit inspection is not configured")
-    if not secrets.compare_digest(x_admin_key, settings.admin_api_key):
-        raise HTTPException(status_code=401, detail="Invalid admin key")
-
-
-def get_owner_token(request: Request, response: Response, *, create: bool) -> str | None:
-    token = request.cookies.get(OWNER_COOKIE)
-    if token:
-        return token
-    if not create:
-        return None
-    token = new_owner_token()
-    response.set_cookie(
-        OWNER_COOKIE,
-        token,
-        max_age=60 * 60 * 24 * 365,
-        httponly=True,
-        secure=settings.app_env.lower() not in {"development", "local"},
-        samesite="lax",
-        path="/",
-    )
-    return token
-
-
 @router.get("/health")
 def health():
     return {"status": "ok", "service": settings.app_name}
@@ -137,7 +166,7 @@ def health():
 @router.get("/admin/audit")
 async def inspect_audit(
     request: Request,
-    x_admin_key: str = Header(default=""),
+    current_user: dict = Depends(require_admin_user),
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     conversation_id: str | None = None,
@@ -147,7 +176,6 @@ async def inspect_audit(
     from_ts: str | None = None,
     to_ts: str | None = None,
 ):
-    _require_admin(x_admin_key)
     try:
         return await run_in_threadpool(
             audit_service.list_query_audit, limit=limit, offset=offset,
@@ -162,13 +190,12 @@ async def inspect_audit(
 @router.get("/admin/audit/metrics")
 async def inspect_audit_metrics(
     request: Request,
-    x_admin_key: str = Header(default=""),
+    current_user: dict = Depends(require_admin_user),
     from_ts: str | None = None,
     to_ts: str | None = None,
     outcome: str | None = None,
     selected_route: str | None = None,
 ):
-    _require_admin(x_admin_key)
     try:
         return await run_in_threadpool(
             audit_service.audit_metrics, from_ts=from_ts, to_ts=to_ts,
@@ -182,7 +209,7 @@ async def inspect_audit_metrics(
 @router.get("/admin/audit/ingestion")
 async def inspect_ingestion_audit(
     request: Request,
-    x_admin_key: str = Header(default=""),
+    current_user: dict = Depends(require_admin_user),
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     document_id: str | None = None,
@@ -191,7 +218,6 @@ async def inspect_ingestion_audit(
     from_ts: str | None = None,
     to_ts: str | None = None,
 ):
-    _require_admin(x_admin_key)
     try:
         return await run_in_threadpool(
             audit_service.list_ingestion_audit, limit=limit, offset=offset,
@@ -204,21 +230,31 @@ async def inspect_ingestion_audit(
 
 
 @router.post("/conversations", status_code=201)
-def new_conversation(request: Request, response: Response):
-    owner = get_owner_token(request, response, create=True)
+def new_conversation(
+    request: Request,
+    current_user: dict = Depends(require_authenticated_user),
+):
     with request.app.state.conversation_lock:
-        thread_id = create_conversation(request.app.state.conversation_store, owner)
+        thread_id = create_conversation(
+            request.app.state.conversation_store, current_user["id"]
+        )
     return {"conversation_id": thread_id}
 
 
 @router.get("/conversations/{conversation_id}")
-def resume_conversation(conversation_id: str, request: Request, response: Response):
-    owner = get_owner_token(request, response, create=False)
+def resume_conversation(
+    conversation_id: str,
+    request: Request,
+    current_user: dict = Depends(require_authenticated_user),
+):
     with request.app.state.conversation_lock:
-        if not owner or not owns_conversation(
-            request.app.state.conversation_store, conversation_id, owner
-        ):
+        owner_id = conversation_user_id(
+            request.app.state.conversation_store, conversation_id
+        )
+        if owner_id is None:
             raise HTTPException(status_code=404, detail="Conversation not found")
+        if owner_id != current_user["id"]:
+            raise HTTPException(status_code=403, detail="Conversation access forbidden")
         try:
             messages = read_messages(request.app.state.agent_graph, conversation_id)
         except Exception as exc:
@@ -227,29 +263,35 @@ def resume_conversation(conversation_id: str, request: Request, response: Respon
 
 
 @router.post("/chat")
-def chat(payload: ChatRequest, request: Request, response: Response):
+def chat(
+    payload: ChatRequest,
+    request: Request,
+    current_user: dict = Depends(require_authenticated_user),
+):
     started = perf_counter()
     conversation_id: str | None = payload.conversation_id
     request_id = request.state.request_id
     try:
-        owner = get_owner_token(
-            request, response, create=payload.conversation_id is None
-        )
         conversation_id = payload.conversation_id
         with request.app.state.conversation_lock:
             if conversation_id is None:
                 conversation_id = create_conversation(
-                    request.app.state.conversation_store, owner
+                    request.app.state.conversation_store, current_user["id"]
                 )
-            elif not owner or not owns_conversation(
-                request.app.state.conversation_store, conversation_id, owner
-            ):
-                raise HTTPException(status_code=404, detail="Conversation not found")
+            else:
+                owner_id = conversation_user_id(
+                    request.app.state.conversation_store, conversation_id
+                )
+                if owner_id is None:
+                    raise HTTPException(status_code=404, detail="Conversation not found")
+                if owner_id != current_user["id"]:
+                    raise HTTPException(status_code=403, detail="Conversation access forbidden")
 
             result = ask(
                 payload.question,
                 thread_id=conversation_id,
                 graph=request.app.state.agent_graph,
+                access_role=current_user["role"],
             )
         source_used = result["source_used"]
         references = result.get("retrieval_results", [])
@@ -278,7 +320,7 @@ def chat(payload: ChatRequest, request: Request, response: Response):
             "answer": result["answer"],
             "source_used": result["source_used"],
             "trace": result.get("trace", []),
-            "citations": result.get("citations", []),
+            "citations": _safe_chat_citations(result.get("citations", [])),
             "rewritten_query": result.get("current_query", payload.question),
             "conversation_id": conversation_id,
         }
@@ -336,14 +378,12 @@ async def ingest(
     file: UploadFile = File(...),
     document_id: str | None = Form(default=None),
     new_document: bool = Form(default=False),
-    x_admin_key: str = Header(default=""),
+    access_level: str | None = Form(default=None),
+    display_name: str | None = Form(default=None),
+    current_user: dict = Depends(require_admin_user),
 ):
     started = perf_counter()
     request_id = request.state.request_id
-    if not settings.admin_api_key:
-        raise HTTPException(status_code=503, detail="Document upload is not configured")
-    if not secrets.compare_digest(x_admin_key, settings.admin_api_key):
-        raise HTTPException(status_code=401, detail="Invalid admin key")
     original_filename = (file.filename or "document").replace("\\", "/").rsplit("/", 1)[-1]
     suffix = Path(original_filename).suffix.lower()
     if suffix not in SUPPORTED:
@@ -353,6 +393,15 @@ async def ingest(
     content = await file.read()
     if not content:
         raise HTTPException(status_code=400, detail="The uploaded document is empty")
+    try:
+        requested_display_name = display_name.strip() if display_name and display_name.strip() else None
+        if requested_display_name and len(requested_display_name) > 160:
+            raise HTTPException(status_code=400, detail="Display name must be 160 characters or fewer")
+        requested_access_level = (
+            validate_access_level(access_level) if access_level is not None else None
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     upload_dir = Path(settings.upload_dir)
     upload_dir.mkdir(parents=True, exist_ok=True)
@@ -363,6 +412,7 @@ async def ingest(
             document_id=document_id,
             new_document=new_document,
             legacy_id=stable_document_id(original_filename),
+            display_name=requested_display_name,
         )
     except AmbiguousDocumentError as exc:
         raise HTTPException(
@@ -371,6 +421,12 @@ async def ingest(
         ) from exc
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    registered_document = request.app.state.document_registry.get_document(document_id)
+    if registered_document is None or registered_document["deleted"]:
+        raise HTTPException(status_code=404, detail="Document not found")
+    target_access_level = validate_access_level(
+        requested_access_level if requested_access_level is not None else registered_document["access_level"]
+    )
     document_dir = upload_dir / document_id
     document_dir.mkdir(parents=True, exist_ok=True)
     dest = document_dir / f"{version}{suffix}"
@@ -384,6 +440,7 @@ async def ingest(
             original_filename,
             content,
             document_id,
+            access_level=target_access_level,
         )
         result = replacement["result"]
         chunks = replacement["chunks"]
@@ -440,6 +497,7 @@ async def ingest(
         "document_id": document_id,
         "document_version": version,
         "generation_id": replacement["generation_id"],
+        "access_level": target_access_level,
         "pages": result.page_count,
         "ocr_pages": result.ocr_pages,
         "vision_pages": result.vision_pages,
@@ -458,24 +516,80 @@ async def ingest(
     }
 
 
-@router.delete("/ingest/{document_id}")
-def delete_ingested_document(
-    document_id: str, request: Request, x_admin_key: str = Header(default="")
+@router.get("/admin/documents")
+def list_admin_documents(
+    request: Request,
+    current_user: dict = Depends(require_admin_user),
 ):
-    if not settings.admin_api_key:
-        raise HTTPException(status_code=503, detail="Document management is not configured")
-    if not secrets.compare_digest(x_admin_key, settings.admin_api_key):
-        raise HTTPException(status_code=401, detail="Invalid admin key")
-    if not re.fullmatch(r"(?:[a-f0-9]{64}|[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})", document_id):
-        raise HTTPException(status_code=400, detail="Invalid document ID")
+    return {"documents": request.app.state.document_registry.list_documents()}
+
+
+@router.patch("/admin/documents/{document_id}/access-level")
+def update_document_access(
+    document_id: str,
+    payload: DocumentAccessUpdate,
+    request: Request,
+    current_user: dict = Depends(require_admin_user),
+):
     try:
-        delete_document_vectors(document_id)
+        access_level = validate_access_level(payload.access_level)
+        change_document_access_level(
+            request.app.state.document_registry, document_id, access_level
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="Document not found") from exc
     except Exception as exc:
+        logger.warning(
+            "Document access update failed request_id=%s category=%s",
+            request.state.request_id,
+            type(exc).__name__,
+        )
         raise HTTPException(
             status_code=502,
-            detail=f"Could not delete the document's Pinecone vectors ({type(exc).__name__}).",
+            detail=(
+                "Could not verify all vector metadata. The document is pending review "
+                "and unavailable through RAG until an administrator retries the update."
+            ),
         ) from exc
-    request.app.state.document_registry.mark_deleted(document_id)
+    return {"document_id": document_id, "access_level": access_level}
+
+
+@router.patch("/admin/documents/{document_id}/display-name")
+def update_document_display_name(
+    document_id: str,
+    payload: DocumentDisplayNameUpdate,
+    request: Request,
+    current_user: dict = Depends(require_admin_user),
+):
+    name = payload.display_name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Display name cannot be empty")
+    try:
+        request.app.state.document_registry.set_display_name(document_id, name)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="Document not found") from exc
+    return {"document_id": document_id, "display_name": name}
+
+
+@router.delete("/ingest/{document_id}")
+def delete_ingested_document(
+    document_id: str,
+    request: Request,
+    current_user: dict = Depends(require_admin_user),
+):
+    if not re.fullmatch(r"(?:[a-f0-9]{64}|[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})", document_id):
+        raise HTTPException(status_code=400, detail="Invalid document ID")
+    with access_control_lock():
+        try:
+            delete_document_vectors(document_id)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Could not delete the document's Pinecone vectors ({type(exc).__name__}).",
+            ) from exc
+        request.app.state.document_registry.mark_deleted(document_id)
 
     upload_dir = Path(settings.upload_dir).resolve()
     document_dir = (upload_dir / document_id).resolve()

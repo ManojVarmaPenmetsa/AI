@@ -13,6 +13,22 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
+ACCESS_LEVELS = frozenset({"shared", "admin_only", "pending_review"})
+_ACCESS_CONTROL_LOCK = threading.RLock()
+
+
+@contextmanager
+def access_control_lock() -> Iterator[None]:
+    """Serialize local retrievals with multi-vector access-level transitions."""
+    with _ACCESS_CONTROL_LOCK:
+        yield
+
+
+def validate_access_level(value: object) -> str:
+    if not isinstance(value, str) or value not in ACCESS_LEVELS:
+        raise ValueError("Access level must be shared, admin_only, or pending_review")
+    return value
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -46,9 +62,12 @@ class DocumentRegistry:
                 CREATE TABLE IF NOT EXISTS documents (
                     document_id TEXT PRIMARY KEY,
                     source_filename TEXT NOT NULL,
+                    display_name TEXT,
                     filename_key TEXT NOT NULL,
                     active_generation_id TEXT,
                     active_version TEXT,
+                    access_level TEXT NOT NULL DEFAULT 'pending_review'
+                        CHECK(access_level IN ('shared','admin_only','pending_review')),
                     deleted INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -81,6 +100,16 @@ class DocumentRegistry:
                     "ALTER TABLE document_generations ADD COLUMN stale_chunk_ids TEXT NOT NULL DEFAULT '[]'"
                 )
             document_columns = {row["name"] for row in db.execute("PRAGMA table_info(documents)")}
+            if "display_name" not in document_columns:
+                db.execute("ALTER TABLE documents ADD COLUMN display_name TEXT")
+            if "access_level" not in document_columns:
+                db.execute(
+                    "ALTER TABLE documents ADD COLUMN access_level TEXT NOT NULL DEFAULT 'pending_review'"
+                )
+            db.execute(
+                "UPDATE documents SET access_level='pending_review' "
+                "WHERE access_level IS NULL OR access_level NOT IN ('shared','admin_only','pending_review')"
+            )
             if "deleted" not in document_columns:
                 db.execute(
                     "ALTER TABLE documents ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0"
@@ -112,9 +141,13 @@ class DocumentRegistry:
         document_id: str | None = None,
         new_document: bool = False,
         legacy_id: str | None = None,
+        display_name: str | None = None,
     ) -> str:
         key = filename_key(source_filename)
         now = _now()
+        name = display_name.strip() if isinstance(display_name, str) else None
+        if name == "":
+            name = None
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
             if document_id:
@@ -124,10 +157,16 @@ class DocumentRegistry:
                 ).fetchone()
                 if row is None:
                     raise LookupError("Document ID is not registered")
-                db.execute(
-                    "UPDATE documents SET source_filename=?, updated_at=? WHERE document_id=?",
-                    (Path(source_filename).name, now, document_id),
-                )
+                if name is None:
+                    db.execute(
+                        "UPDATE documents SET source_filename=?, updated_at=? WHERE document_id=?",
+                        (Path(source_filename).name, now, document_id),
+                    )
+                else:
+                    db.execute(
+                        "UPDATE documents SET source_filename=?, display_name=?, updated_at=? WHERE document_id=?",
+                        (Path(source_filename).name, name, now, document_id),
+                    )
                 return document_id
 
             if not new_document:
@@ -138,15 +177,21 @@ class DocumentRegistry:
                 if len(rows) > 1:
                     raise AmbiguousDocumentError([row[0] for row in rows])
                 if rows:
-                    return str(rows[0][0])
+                    existing_id = str(rows[0][0])
+                    if name is not None:
+                        db.execute(
+                            "UPDATE documents SET display_name=?, updated_at=? WHERE document_id=?",
+                            (name, now, existing_id),
+                        )
+                    return existing_id
 
             # First-use adoption keeps the pre-registry filename-hash identity, if
             # present, while making the registry the durable source of truth.
             chosen = legacy_id if legacy_id and not new_document else str(uuid.uuid4())
             db.execute(
-                "INSERT INTO documents(document_id, source_filename, filename_key, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (chosen, Path(source_filename).name, key, now, now),
+                "INSERT INTO documents(document_id, source_filename, display_name, filename_key, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (chosen, Path(source_filename).name, name, key, now, now),
             )
             return chosen
 
@@ -289,10 +334,25 @@ class DocumentRegistry:
             )
         return fresh_id
 
-    def activate_generation(self, document_id: str, generation_id: str, ids: list[str]) -> None:
+    def activate_generation(
+        self,
+        document_id: str,
+        generation_id: str,
+        ids: list[str],
+        access_level: str | None = None,
+    ) -> None:
         now = _now()
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
+            document = db.execute(
+                "SELECT access_level FROM documents WHERE document_id=? AND deleted=0",
+                (document_id,),
+            ).fetchone()
+            if document is None:
+                raise RuntimeError("Document is missing or deleted")
+            target_access_level = validate_access_level(
+                access_level if access_level is not None else document["access_level"]
+            )
             gen = db.execute(
                 "SELECT document_version, status, expected_chunk_ids FROM document_generations "
                 "WHERE generation_id=? AND document_id=?",
@@ -313,37 +373,84 @@ class DocumentRegistry:
                 (now, generation_id),
             )
             db.execute(
-                "UPDATE documents SET active_generation_id=?, active_version=?, deleted=0, updated_at=? WHERE document_id=?",
-                (generation_id, gen["document_version"], now, document_id),
+                "UPDATE documents SET active_generation_id=?, active_version=?, access_level=?, updated_at=? WHERE document_id=?",
+                (generation_id, gen["document_version"], target_access_level, now, document_id),
             )
 
-    def active_generation_filter(self) -> dict:
+    def get_document(self, document_id: str) -> dict | None:
+        with self._connection() as db:
+            row = db.execute(
+                "SELECT document_id, COALESCE(display_name, source_filename) AS display_name, source_filename, active_generation_id, active_version, "
+                "access_level, deleted, updated_at FROM documents WHERE document_id=?",
+                (document_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def list_documents(self) -> list[dict]:
+        with self._connection() as db:
+            rows = db.execute(
+                "SELECT d.document_id, COALESCE(d.display_name, d.source_filename) AS display_name, d.source_filename, "
+                "d.active_generation_id, d.active_version, d.access_level, d.updated_at, "
+                "COALESCE(g.status, 'not_indexed') AS status "
+                "FROM documents d LEFT JOIN document_generations g "
+                "ON g.generation_id=d.active_generation_id AND g.document_id=d.document_id "
+                "WHERE d.deleted=0 "
+                "ORDER BY display_name COLLATE NOCASE, d.document_id"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def set_display_name(self, document_id: str, display_name: str) -> None:
+        name = display_name.strip()
+        if not name:
+            raise ValueError("Display name cannot be empty")
+        with self._connection() as db:
+            cursor = db.execute(
+                "UPDATE documents SET display_name=?, updated_at=? WHERE document_id=? AND deleted=0",
+                (name, _now(), document_id),
+            )
+            if cursor.rowcount != 1:
+                raise LookupError("Document not found")
+
+    def set_access_level(self, document_id: str, access_level: str) -> None:
+        access_level = validate_access_level(access_level)
+        with self._connection() as db:
+            cursor = db.execute(
+                "UPDATE documents SET access_level=?, updated_at=? "
+                "WHERE document_id=? AND deleted=0",
+                (access_level, _now(), document_id),
+            )
+            if cursor.rowcount != 1:
+                raise LookupError("Document not found")
+
+    def active_generation_filter(self, role: str = "user") -> dict | None:
+        if role not in {"user", "admin"}:
+            raise ValueError("Invalid retrieval role")
+        allowed_levels = {"shared"} if role == "user" else {"shared", "admin_only"}
         with self._connection() as db:
             active = db.execute(
-                "SELECT document_id, active_generation_id, deleted FROM documents"
+                "SELECT d.document_id, d.active_generation_id, d.deleted, d.access_level "
+                "FROM documents AS d JOIN document_generations AS g "
+                "ON g.generation_id=d.active_generation_id AND g.document_id=d.document_id "
+                "AND g.status='active'"
             ).fetchall()
-        active = [row for row in active if row["active_generation_id"] and not row["deleted"]]
+        active = [
+            row for row in active
+            if row["active_generation_id"] and not row["deleted"]
+            and row["access_level"] in allowed_levels
+        ]
         clauses = [
             {"$and": [
                 {"document_id": row["document_id"]},
                 {"generation_id": row["active_generation_id"]},
+                {"access_level": row["access_level"]},
             ]}
             for row in active
         ]
-        active_ids = [row["document_id"] for row in active]
-        with self._connection() as db:
-            deleted_ids = [
-                row[0] for row in db.execute("SELECT document_id FROM documents WHERE deleted=1")
-            ]
-        # Continue serving old vectors until a document has an activated new
-        # generation. This safely supports vectors predating generation metadata.
-        legacy = {"generation_id": {"$exists": False}}
-        excluded_legacy_ids = sorted(set(active_ids + deleted_ids))
-        if excluded_legacy_ids:
-            clauses.append({"$and": [legacy, {"document_id": {"$nin": excluded_legacy_ids}}]})
-        else:
-            clauses.append(legacy)
-        return {"$or": clauses}
+        # Only exact registered document/generation pairs are visible. Legacy,
+        # unknown, inactive, and deleted vectors never receive a fallback path.
+        if clauses:
+            return {"$or": clauses}
+        return None
 
     def inactive_generations(self, document_id: str, active_generation_id: str) -> list[str]:
         with self._connection() as db:
