@@ -46,7 +46,7 @@ class DocumentAccessTests(unittest.TestCase):
         self.assertEqual(renamed["source_filename"], "hash-file.pdf")
         self.assertEqual(renamed["active_generation_id"], before_generation)
         self.assertEqual(self.registry.generation_chunk_ids(before_generation), ["vector-stable"])
-        listing = self.registry.list_documents()[0]
+        listing = next(row for row in self.registry.list_documents() if row["document_id"] == original_id)
         self.assertEqual(listing["display_name"], "Cold Storage Alert")
         self.assertEqual(listing["status"], "active")
 

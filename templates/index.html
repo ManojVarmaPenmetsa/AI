@@ -169,25 +169,28 @@
 
   <div id="uploadModal" class="modal hidden admin-only role-hidden" role="dialog" aria-modal="true" aria-labelledby="uploadTitle">
     <div class="modal-card">
-      <div class="modal-head"><h2 id="uploadTitle">Add a company document</h2><button id="closeUpload" type="button" aria-label="Close upload dialog">×</button></div>
-      <p class="muted">Upload PDF, TXT, Markdown, or DOCX. The document is chunked, embedded, and indexed into Pinecone.</p>
-      <label class="field-label" for="fileInput">Document file</label>
-      <input id="fileInput" type="file" accept=".pdf,.txt,.md,.docx" />
-      <label class="field-label" for="documentDisplayName">Document display name (optional)</label>
-      <input id="documentDisplayName" type="text" maxlength="160" placeholder="Example: Cold Storage Alert" />
-      <label class="field-label" for="documentAccess">Document access</label>
-      <select id="documentAccess" class="audit-filter">
-        <option value="">Keep current classification; new documents default to pending review</option>
-        <option value="shared">All authenticated users</option>
-        <option value="admin_only">Administrators only</option>
-        <option value="pending_review">Pending review — not searchable</option>
-      </select>
-      <button id="uploadBtn" type="button" class="send-btn full">Index document</button>
-      <div id="uploadStatus" class="upload-status" role="status" aria-live="polite"></div>
+      <section id="uploadSection" class="modal-upload" aria-labelledby="uploadTitle">
+        <div class="modal-head"><h2 id="uploadTitle">Add a company document</h2><div class="modal-head-actions"><button id="toggleUpload" type="button" aria-expanded="true" aria-controls="uploadForm">Hide upload form</button><button id="closeUpload" type="button" aria-label="Close upload dialog">×</button></div></div>
+        <div id="uploadForm" class="upload-form">
+          <p class="muted">Upload PDF, TXT, Markdown, or DOCX. The document is chunked, embedded, and indexed into Pinecone.</p>
+          <div class="upload-fields">
+            <div class="upload-field upload-file-field"><label class="field-label" for="fileInput">Document file</label><input id="fileInput" type="file" accept=".pdf,.txt,.md,.docx" /></div>
+            <div class="upload-field"><label class="field-label" for="documentDisplayName">Document display name (optional)</label><input id="documentDisplayName" type="text" maxlength="160" placeholder="Example: Cold Storage Alert" /></div>
+            <div class="upload-field"><label class="field-label" for="documentAccess">Document access</label><select id="documentAccess" class="audit-filter">
+              <option value="">Keep current classification; new documents default to pending review</option>
+              <option value="shared">All authenticated users</option>
+              <option value="admin_only">Administrators only</option>
+              <option value="pending_review">Pending review — not searchable</option>
+            </select></div>
+          </div>
+          <button id="uploadBtn" type="button" class="send-btn full">Index document</button>
+          <div id="uploadStatus" class="upload-status" role="status" aria-live="polite"></div>
+        </div>
+      </section>
       <section class="document-review" aria-labelledby="documentReviewTitle">
         <h3 id="documentReviewTitle">Document access review</h3>
         <p class="muted">Pending documents are excluded from search until classified.</p>
-        <div id="adminDocuments" class="document-review-list" aria-live="polite"></div>
+        <div id="adminDocuments" class="document-review-list" tabindex="0" aria-label="Scrollable document access review list" aria-live="polite"></div>
       </section>
     </div>
   </div>

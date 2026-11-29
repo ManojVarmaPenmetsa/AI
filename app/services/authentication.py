@@ -53,7 +53,8 @@ class AuthenticationStore:
         finally:
             connection.close()
 
-    def initialize(self) -> None:
+    def initialize(self, admin_email: str = "") -> None:
+        normalized_admin_email = admin_email.strip().lower()
         with self._connection() as connection:
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS app_users (
@@ -80,10 +81,24 @@ class AuthenticationStore:
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS app_sessions_user_idx ON app_sessions(user_id)"
             )
+            # Keep the single configured bootstrap account authoritative. This
+            # also demotes stale/unknown roles when the configured address changes.
+            connection.execute(
+                """UPDATE app_users
+                   SET role = CASE
+                       WHEN lower(trim(email)) = ? AND ? != '' THEN 'admin'
+                       ELSE 'user'
+                   END""",
+                (normalized_admin_email, normalized_admin_email),
+            )
 
-    def create_or_update_user(self, claims: dict[str, Any]) -> dict[str, Any]:
+    def create_or_update_user(
+        self, claims: dict[str, Any], *, admin_email: str = ""
+    ) -> dict[str, Any]:
         google_sub = str(claims.get("sub") or "").strip()
         email = str(claims.get("email") or "").strip().lower()
+        normalized_admin_email = admin_email.strip().lower()
+        role = "admin" if normalized_admin_email and email == normalized_admin_email else "user"
         name = str(claims.get("name") or email).strip()
         picture = claims.get("picture")
         if not google_sub or not email:
@@ -93,13 +108,13 @@ class AuthenticationStore:
             connection.execute(
                 """INSERT OR IGNORE INTO app_users
                     (id, google_sub, email, name, picture, role, created_at)
-                    VALUES (?, ?, ?, ?, ?, 'user', ?)""",
-                (str(uuid.uuid4()), google_sub, email, name, picture, _iso(_now())),
+                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (str(uuid.uuid4()), google_sub, email, name, picture, role, _iso(_now())),
             )
             connection.execute(
-                """UPDATE app_users SET email = ?, name = ?, picture = ?
+                """UPDATE app_users SET email = ?, name = ?, picture = ?, role = ?
                     WHERE google_sub = ?""",
-                (email, name, picture, google_sub),
+                (email, name, picture, role, google_sub),
             )
             row = connection.execute(
                 """SELECT id, google_sub, email, name, picture, role, created_at

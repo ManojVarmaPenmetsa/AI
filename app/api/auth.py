@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 
 from authlib.integrations.base_client.errors import OAuthError
 from authlib.integrations.starlette_client import OAuth
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse
 
 from app.core.config import get_settings
@@ -27,6 +27,24 @@ oauth.register(
         "code_challenge_method": "S256",
     },
 )
+
+
+def require_authenticated_user(request: Request) -> dict:
+    """Return the user for the current server-side session, or reject the request."""
+    session_id = request.cookies.get(SESSION_COOKIE_NAME)
+    user = request.app.state.authentication_store.get_user_for_session(session_id)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    return user
+
+
+def require_admin_user(
+    current_user: dict = Depends(require_authenticated_user),
+) -> dict:
+    """Require the authenticated application user to have the stored admin role."""
+    if current_user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Administrator access required")
+    return current_user
 
 
 def _require_oauth_configuration() -> None:
@@ -88,7 +106,9 @@ async def google_callback(request: Request):
         email = str(claims.get("email") or "").strip()
         if not google_sub or not email:
             raise ValueError("Required Google identity claims were missing")
-        user = request.app.state.authentication_store.create_or_update_user(dict(claims))
+        user = request.app.state.authentication_store.create_or_update_user(
+            dict(claims), admin_email=settings.admin_email
+        )
         session_id, max_age = request.app.state.authentication_store.create_session(user["id"])
     except (OAuthError, ValueError) as exc:
         logger.info("Google login was rejected (%s)", type(exc).__name__)

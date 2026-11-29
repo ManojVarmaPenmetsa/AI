@@ -44,7 +44,7 @@ def create_app() -> FastAPI:
             app.state.conversation_store = connection
             app.state.conversation_lock = RLock()
             authentication_store = AuthenticationStore(settings.conversation_db_path)
-            authentication_store.initialize()
+            authentication_store.initialize(settings.admin_email)
             app.state.authentication_store = authentication_store
             app.state.document_registry = DocumentRegistry(settings.document_registry_db_path)
             app.state.agent_graph = build_graph(checkpointer=checkpointer)

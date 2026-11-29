@@ -15,6 +15,7 @@ class EvidenceGrade(BaseModel):
     )
 
 class AgentState(MessagesState, total=False):
+    authorization_role: Literal["user", "admin"]
     question: str
     current_query: str
     kb_docs: List[Document]

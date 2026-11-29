@@ -150,7 +150,19 @@ document.getElementById('newConversation').addEventListener('click',async()=>{
 const modal=document.getElementById('uploadModal');
 const openUploadButton=document.getElementById('openUpload');
 function closeUploadDialog(){modal.classList.add('hidden');openUploadButton.focus();}
-openUploadButton.onclick=()=>{if(currentRole!=='admin')return; modal.classList.remove('hidden');document.getElementById('fileInput').focus();loadAdminDocuments();};
+function setUploadExpanded(expanded){
+  const form=document.getElementById('uploadForm');
+  const toggle=document.getElementById('toggleUpload');
+  const section=document.getElementById('uploadSection');
+  form.hidden=!expanded;
+  section.classList.toggle('is-collapsed',!expanded);
+  toggle.textContent=expanded?'Hide upload form':'Show upload form';
+  toggle.setAttribute('aria-expanded',String(expanded));
+  document.getElementById('uploadTitle').textContent=expanded?'Add a company document':'Upload a new document';
+  if(expanded)document.getElementById('fileInput').focus();else toggle.focus();
+}
+document.getElementById('toggleUpload').onclick=()=>setUploadExpanded(document.getElementById('uploadForm').hidden);
+openUploadButton.onclick=()=>{if(currentRole!=='admin')return; modal.classList.remove('hidden');setUploadExpanded(true);loadAdminDocuments();};
 document.getElementById('closeUpload').onclick=closeUploadDialog;
 modal.addEventListener('click',event=>{if(event.target===modal)closeUploadDialog();});
 document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!modal.classList.contains('hidden'))closeUploadDialog();});
@@ -165,16 +177,26 @@ async function loadAdminDocuments(){
     if(!response.ok)throw apiError(response,data,'Could not load documents');
     if(!data.documents?.length){list.textContent='No registered documents.';return;}
     data.documents.forEach(doc=>{
-      const row=document.createElement('div'); row.className='document-review-row';
-      const name=document.createElement('strong'); name.textContent=doc.display_name||doc.source_filename;
-      const original=document.createElement('small'); original.className='muted'; original.textContent=doc.source_filename;
-      const nameInput=document.createElement('input'); nameInput.type='text'; nameInput.maxLength=160; nameInput.value=doc.display_name||doc.source_filename; nameInput.setAttribute('aria-label','Document display name');
+      const row=document.createElement('article'); row.className='document-review-row';
+      const heading=document.createElement('div'); heading.className='document-card-heading';
+      const name=document.createElement('strong'); name.className='document-card-name'; name.textContent=doc.display_name||doc.source_filename;
+      const original=document.createElement('small'); original.className='document-card-original muted'; original.textContent=doc.source_filename; original.title=doc.source_filename;
+      const state=document.createElement('span'); state.className=`document-status ${doc.active_generation_id?'is-active':'is-pending'}`; state.textContent=doc.active_generation_id?'Active':'Pending';
+      heading.append(name,original,state);
+      const nameControls=document.createElement('section'); nameControls.className='document-name-controls';
+      const nameInput=document.createElement('input'); nameInput.type='text'; nameInput.maxLength=160; nameInput.value=doc.display_name||doc.source_filename; nameInput.id=`document-name-${doc.document_id}`;
+      const nameField=document.createElement('label'); nameField.className='document-control-label'; nameField.textContent='Display name'; nameField.htmlFor=nameInput.id;
       const saveName=document.createElement('button'); saveName.type='button'; saveName.className='secondary-btn'; saveName.textContent='Save name';
+      nameControls.append(nameField,nameInput,saveName);
+      const accessControls=document.createElement('section'); accessControls.className='document-access-controls';
       const select=document.createElement('select'); select.className='audit-filter';
+      select.setAttribute('aria-label','Document access classification');
       Object.entries(accessLevelLabels).forEach(([value,label])=>{const option=document.createElement('option');option.value=value;option.textContent=label;select.appendChild(option);});
       select.value=accessLevelLabels[doc.access_level]?doc.access_level:'pending_review';
       const save=document.createElement('button'); save.type='button'; save.className='secondary-btn'; save.textContent='Save access';
-      const status=document.createElement('span'); status.className='muted'; status.textContent=doc.active_generation_id?'Active':'Not indexed';
+      const status=document.createElement('span'); status.className='document-save-status muted'; status.textContent=`Current: ${accessLevelLabels[doc.access_level]||'Pending review'}`;
+      const accessLabel=document.createElement('label'); accessLabel.className='document-control-label'; accessLabel.textContent='Access classification';
+      accessControls.append(accessLabel,select,save,status);
       save.onclick=async()=>{
         save.disabled=true; status.textContent='Updating...';
         try{
@@ -193,7 +215,7 @@ async function loadAdminDocuments(){
         }catch(error){status.textContent=`Name update failed: ${error.message}`;}
         finally{saveName.disabled=false;}
       };
-      row.append(name,original,nameInput,saveName,select,save,status); list.appendChild(row);
+      row.append(heading,nameControls,accessControls); list.appendChild(row);
     });
   }catch(error){list.textContent=`Could not load documents: ${error.message}`;}
 }

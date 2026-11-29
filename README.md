@@ -123,10 +123,10 @@ Configure credentials in a `.env` file at the repository root or in `.conda_env/
 OPENROUTER_API_KEY=your_openrouter_api_key
 PINECONE_API_KEY=your_pinecone_api_key
 TAVILY_API_KEY=your_tavily_api_key
-ADMIN_API_KEY=replace_with_a_long_random_secret
+ADMIN_EMAIL=your-google-email@example.com
 ```
 
-`ADMIN_API_KEY` is required for document uploads through the UI. Keep `.env` private; never commit API keys or upload real company documents to Git.
+Set `ADMIN_EMAIL` to the verified Google account email that should receive the `admin` role. All other Google accounts receive the `user` role. Leave it empty to disable admin access. Keep `.env` private; never commit credentials or upload real company documents to Git.
 
 ## Index sample knowledge
 
@@ -137,6 +137,20 @@ python ingest_sample_kb.py
 ```
 
 The configured defaults are Pinecone index `fde-it-support-rag` and namespace `company-it-kb`. Settings may be overridden using environment variables, including `PINECONE_INDEX_NAME`, `PINECONE_NAMESPACE`, `EMBEDDING_MODEL`, `TOP_K`, and `MAX_RETRIES`. The index dimension must match the embedding model; the application reports a mismatch rather than deleting an existing index. The first local embedding run may download the Hugging Face model.
+
+### Reset and rebuild the demo knowledge base
+
+For an intentional clean rebuild, run this local-only script from the project root:
+
+```powershell
+python reset_demo_knowledge_base.py
+```
+
+The script is not an API route. It refuses configurations other than this demo's `fde-it-support-rag` index and `company-it-kb` namespace, prints both targets, and requires you to type `fde-it-support-rag/company-it-kb`. It deletes vectors only from that namespace, verifies Pinecone reports zero vectors, and then clears only `documents`, `document_generations`, and `document_locks` in `DOCUMENT_REGISTRY_DB_PATH`. It does not delete the Pinecone index, uploaded files, users, sessions, conversations, messages, or audit history. If Pinecone does not report an empty namespace, it leaves the registry unchanged.
+
+After the reset, re-index the sample handbook and runbook with `python ingest_sample_kb.py`. To re-index original uploads, sign in with an admin account and upload each preserved source document again using **Index document**. The current uploaded PDF remains in `uploads/`; the reset script does not remove it.
+
+The sample loader has an explicit per-file access map in `ingest_sample_kb.py`. Both bundled sample files are set to `pending_review` because their audience has not been confirmed; an admin can classify them in the **Document access review** list before they become searchable. New uploads with no selected level also default to `pending_review`. Select **All authenticated users** or **Administrators only** only when that audience is intended.
 
 ## Run the application locally
 
@@ -158,6 +172,8 @@ python run.py
 
 Open `http://localhost:8000`, choose **Continue with Google**, and complete the Google sign-in. The UI should then show the signed-in user's name and a **Logout** button. `GET /api/auth/me` reports the current app session. The app stores users and hashed session identifiers in the existing conversation SQLite database. The browser's short-lived signed OAuth transaction cookie contains only OIDC state/nonce/PKCE data; Google tokens are not retained. Local HTTP is allowed only for localhost; use HTTPS for deployed callbacks and set `APP_ENV=production` so cookies are marked Secure.
 
+Set `ADMIN_EMAIL` in the active environment file to the verified Google email for the initial administrator. On startup and Google sign-in, that matching account is assigned `admin`; all other accounts are assigned `user`. The role is stored on the server-side application user and is not accepted from browser input. Leave `ADMIN_EMAIL` empty to make every account a normal user.
+
 Conversations are stored in `CONVERSATION_DB_PATH` (default `data/conversations.db`). The LangGraph checkpointer and the conversation ownership registry share this database connection, while audit records remain in `AUDIT_DB_PATH`. SQLite is suitable for local development and a single host with durable disk storage. Before scaling to multiple app replicas, move the checkpointer, ownership registry, audit records, and document registry to shared managed database storage. This app currently configures SQLite for these stores.
 
 To run the local app on port 8080 instead, launch `uvicorn app.main:app --host 127.0.0.1 --port 8080 --reload` directly. Use the callback URL and browser origin configured for that run.
@@ -170,7 +186,7 @@ The Dockerfile is configured for a containerized web service. It listens on the 
 
 The container's local filesystem is temporary on App Platform. Files written there can be lost when an instance is replaced, and each instance has its own filesystem. App Platform does not support persistent volumes. This app currently writes conversations, audit records, the document registry, and uploaded source files to local SQLite databases and the local `uploads/` directory. Do not treat those local paths as durable production storage on App Platform. Before accepting persistent conversations or document uploads, migrate these stores to durable services (for example, a managed database for SQLite-backed state and Spaces for uploaded files) and configure backups. The app's current SQLite document registry and local upload workflow are not multi-instance safe.
 
-Configure production values as App Platform runtime environment variables; do not commit a `.env` file or bake secrets into the image. At minimum, set `APP_ENV=production`, `OPENROUTER_API_KEY`, `PINECONE_API_KEY`, `OCR_SPACE_API_KEY`, `TAVILY_API_KEY` when using web fallback, and a strong `ADMIN_API_KEY` when enabling document upload or admin audit endpoints. `APP_ENV=production` makes the conversation-owner cookie use the `Secure` flag. Set `PINECONE_INDEX_NAME`, `PINECONE_NAMESPACE`, and the embedding model/dimension to the intended production corpus. The app can create the configured Pinecone index if it is missing, so verify the target credentials and index settings before startup.
+Configure production values as App Platform runtime environment variables; do not commit a `.env` file or bake secrets into the image. At minimum, set `APP_ENV=production`, `OPENROUTER_API_KEY`, `PINECONE_API_KEY`, `OCR_SPACE_API_KEY`, `TAVILY_API_KEY` when using web fallback, and `ADMIN_EMAIL` to the verified Google account that should receive admin access. `APP_ENV=production` marks session cookies Secure. Set `PINECONE_INDEX_NAME`, `PINECONE_NAMESPACE`, and the embedding model/dimension to the intended production corpus. The app can create the configured Pinecone index if it is missing, so verify the target credentials and index settings before startup.
 
 App Platform can check `GET /api/health` on port `8080` (or the configured HTTP port). This endpoint currently confirms only that the web process responds; it does not verify database or provider connectivity. The Docker image downloads the Hugging Face embedding model on first use, which can add startup time and runtime disk/memory usage. Review deployment logs and memory/disk metrics before increasing traffic or enabling multiple instances.
 
@@ -183,7 +199,7 @@ docker build -t agentic-rag .
 docker run --rm -p 8080:8080 --env-file .conda_env/.env agentic-rag
 ```
 
-Alternatively, pass the path to your root `.env` file. Provide the required OpenRouter, Pinecone, and Tavily credentials, and set `ADMIN_API_KEY` to enable uploads. The container listens on port `8080` and is exposed locally at `http://127.0.0.1:8080`. Container-local audit records and uploads are not persistent when the container is removed unless you configure Docker volumes.
+Alternatively, pass the path to your root `.env` file. Provide the required OpenRouter, Pinecone, and Tavily credentials, and set `ADMIN_EMAIL` to enable admin-only uploads and audit access. The container listens on port `8080` and is exposed locally at `http://127.0.0.1:8080`. Container-local audit records and uploads are not persistent when the container is removed unless you configure Docker volumes.
 
 The Docker build installs CPU-only PyTorch for the local Hugging Face embedding model to avoid CUDA packages. If the platform builder still runs out of memory, increase the build instance memory; the embedding model also uses memory at runtime.
 
@@ -196,17 +212,17 @@ Invoke-RestMethod -Method Post `
   -Body '{"question":"How do I connect to the company VPN?"}'
 ```
 
-The response includes `answer`, `source_used`, `trace`, `citations`, `rewritten_query`, and `conversation_id`. Pass that ID in subsequent `/api/chat` requests to continue the thread. `POST /api/conversations` starts a new thread; `GET /api/conversations/{conversation_id}` resumes its visible message history. The API sets an opaque HttpOnly browser cookie and binds each ID to that owner token. This is browser-level isolation; deployments that need account-level identity should connect it to the application's authentication system.
+The response includes `answer`, `source_used`, `trace`, `citations`, `rewritten_query`, and `conversation_id`. Pass that ID in subsequent `/api/chat` requests to continue the thread. `POST /api/conversations` starts a new thread; `GET /api/conversations/{conversation_id}` resumes its visible message history. Both endpoints require the Google-backed application session and bind each conversation to the authenticated user's application ID.
 
 ## Add a company document
 
-Use **Add company document** in the UI, enter the configured admin key, and choose a PDF, TXT, Markdown, or DOCX file. The `/api/ingest` endpoint also accepts the `X-Admin-Key` header. Upload access is disabled if `ADMIN_API_KEY` is not configured.
+Sign in with the Google account configured by `ADMIN_EMAIL`, then use **Add company document** to choose a PDF, TXT, Markdown, or DOCX file. The `/api/ingest` endpoint requires an authenticated application session with the server-stored `admin` role.
 
 PDF ingestion first extracts selectable page text and detected tables. Pages with little selectable text are rendered and sent to the configured OCR provider. Relevant pages with large embedded images or many vector drawings are rendered as complete pages for visual analysis, subject to `PDF_VISION_MAX_PAGES`. The example configuration uses `VISION_MODEL=nvidia/nemotron-3.5-super-vl:free` for visual analysis. The vision client reuses `OPENROUTER_API_KEY` and `OPENROUTER_BASE_URL` unless `VISION_API_KEY` or `VISION_BASE_URL` overrides them. Keep the base URL as an API root (for OpenRouter, `https://openrouter.ai/api/v1`); the OpenAI-compatible client adds `/chat/completions` once, and a configured URL that already ends in that path is normalized first. The main chat model remains controlled separately by `OPENROUTER_MODEL`. When there are visual pages but vision is unavailable, the upload response reports `vision_status` as `not_configured` or `partial`; successfully described pages report `completed`. Text and OCR continue to be indexed where possible. Provider errors, empty responses, and page-limit skips appear as warnings.
 
 OCR defaults to OCR.space (`OCR_PROVIDER=ocr_space`). It processes rendered pages with little selectable text and embedded images on text-bearing pages; it does not run on every page. Configure `OCR_SPACE_API_KEY`, `OCR_SPACE_API_URL` (default `https://api.ocr.space/parse/image`), and `OCR_SPACE_ENGINE` (default `2`). OCR.space receives page images using its HTTPS multipart API; each PDF page is submitted individually and images are resized/re-encoded to fit the free-tier 1 MB file limit. Inputs that cannot be reduced below `OCR_SPACE_MAX_FILE_BYTES` fail that page with a warning. OCR.space free-tier limits include 25,000 requests/month, 500 requests/day per IP, a 1 MB file size limit, and a 3-page PDF limit; page-by-page processing keeps each request within that PDF page cap, but ingestion can still hit the API quota. OCR.space extracts text and does not interpret diagrams; visual descriptions remain a separate, selective Gemma/OpenRouter step. Set `OCR_PROVIDER=none` to disable OCR. `OCR_TIMEOUT_SECONDS`, render DPI, page text threshold, visual thresholds, maximum rendered pixel count (`PDF_VISION_MAX_PIXELS`), maximum image payload bytes (`PDF_VISION_MAX_IMAGE_BYTES`), and maximum number of vision pages are configurable. Oversized pages/images and provider failures are reported as upload warnings while other extracted content continues through indexing.
 
-To try PDF ingestion locally, set `OCR_SPACE_API_KEY`, `OPENROUTER_API_KEY`, and `ADMIN_API_KEY` in the active env file (`.conda_env/.env` takes precedence over the root `.env`), start the app, and upload a small PDF from **Add company document**. Check the returned page, OCR, and vision status fields and then ask a question grounded in its visual content to verify retrieval. Run the mocked, no-paid-API unit suite with `python -m unittest discover -s tests -v` (or `.\.conda_env\python.exe -m unittest discover -s tests -v`). OpenRouter free-model limits vary by account and may change; check the current key's allowance through OpenRouter's key API or dashboard. A free route may be rate-limited or temporarily unavailable; such pages are marked partial and their ordinary text/OCR remain indexed. Select another model that explicitly lists image input in the [OpenRouter model browser](https://openrouter.ai/models?input_modalities=image) by changing `VISION_MODEL`; do not change `OPENROUTER_MODEL` unless you intend to change chat behavior.
+To try PDF ingestion locally, set `ADMIN_EMAIL` to your verified Google account email, plus `OCR_SPACE_API_KEY` and `OPENROUTER_API_KEY`, in the active env file (`.conda_env/.env` takes precedence over the root `.env`). Restart the app, sign in with that Google account, and upload a small PDF from **Add company document**. Check the returned page, OCR, and vision status fields and then ask a question grounded in its visual content to verify retrieval. Run the mocked, no-paid-API unit suite with `python -m unittest discover -s tests -v` (or `.\.conda_env\python.exe -m unittest discover -s tests -v`). OpenRouter free-model limits vary by account and may change; check the current key's allowance through OpenRouter's key API or dashboard. A free route may be rate-limited or temporarily unavailable; such pages are marked partial and their ordinary text/OCR remain indexed. Select another model that explicitly lists image input in the [OpenRouter model browser](https://openrouter.ai/models?input_modalities=image) by changing `VISION_MODEL`; do not change `OPENROUTER_MODEL` unless you intend to change chat behavior.
 
 Ingestion audit records store document identifiers, version, status, vision status, and safe warning diagnostics. They do not store document text, image payloads, API keys, or model responses.
 
@@ -214,24 +230,19 @@ Ingestion audit records store document identifiers, version, status, vision stat
 
 `audit.db` remains separate from conversation ownership/history and the LangGraph checkpoint database. Chat records include a generated request ID, conversation ID, outcome (`answered`, `insufficient_evidence`, or `failed`), route, source/page/chunk references, evidence grades, web fallback flag, rewrite/retry counts, total latency, and workflow node timings. New audit rows do not retain the question text; they retain only its character count. Query rewriting traces are stored as stage labels, without rewritten text. Ingestion records include status, request ID, duration, vision status, error category, and safe diagnostics.
 
-On startup, `init_db()` applies an additive SQLite migration to the existing audit tables and creates indexes for timestamp, request, conversation, outcome, route, document, and ingestion status filters. Existing rows remain in place. For inspection, configure `ADMIN_API_KEY` and send it as `X-Admin-Key`:
+On startup, `init_db()` applies an additive SQLite migration to the existing audit tables and creates indexes for timestamp, request, conversation, outcome, route, document, and ingestion status filters. Existing rows remain in place. Audit and ingestion endpoints require a valid application session whose server-stored user role is `admin`.
 
-The copilot page includes an **Audit Dashboard** view that requests these same protected endpoints. Enter the admin key in the dashboard to load actual backend records; the key is held only in the current page session. It shows request totals, failure rate, private-KB answers, web fallback, insufficient-evidence outcomes, average latency, recent request/ingestion errors, source/page references, and per-request workflow timelines. Date, outcome, and workflow route filters are applied to the request metrics and history; ingestion history follows the date range. Loading, empty, and error states are shown explicitly.
+The copilot page shows the **Audit Dashboard** and document-ingestion controls only to admin users. The browser sends its existing HttpOnly-backed session automatically; no shared admin key is sent by the frontend. The dashboard shows request totals, failure rate, private-KB answers, web fallback, insufficient-evidence outcomes, average latency, recent request/ingestion errors, source/page references, and per-request workflow timelines. Date, outcome, and workflow route filters are applied to the request metrics and history; ingestion history follows the date range. Loading, empty, and error states are shown explicitly.
 
 ```powershell
-Invoke-RestMethod -Headers @{"X-Admin-Key"="<ADMIN_API_KEY>"} `
-  "http://127.0.0.1:8080/api/admin/audit?limit=50&outcome=insufficient_evidence"
-Invoke-RestMethod -Headers @{"X-Admin-Key"="<ADMIN_API_KEY>"} `
-  "http://127.0.0.1:8080/api/admin/audit/ingestion?status=failed"
-Invoke-RestMethod -Headers @{"X-Admin-Key"="<ADMIN_API_KEY>"} `
-  "http://127.0.0.1:8080/api/admin/audit/metrics"
+Use the dashboard while signed in with the configured admin Google account. For direct API inspection, call these endpoints from the authenticated browser session or provide its session cookie using a trusted local client.
 ```
 
 History supports pagination and filters for conversation/request/outcome or ingestion document/status, plus ISO timestamp bounds `from_ts` and `to_ts`. Metrics separate successfully answered requests from insufficient-evidence and failed requests. Keep the audit database access-controlled and apply an appropriate retention policy; legacy rows retain the question text they already stored, but audit inspection endpoints do not return that legacy text.
 
 The document registry is stored in `DOCUMENT_REGISTRY_DB_PATH` (default `data/document_registry.db`), separately from conversations and audit records. It assigns durable document identities, tracks ingestion generations, and records which fully verified generation is active. Uploads are parsed and chunked, upserted, fetched back by expected chunk IDs, and only then activated in a SQLite transaction. Retrieval filters to active generations and continues to include older vectors that have no generation metadata until a replacement for their document is activated. Failed or incomplete generations remain inactive. Cleanup after activation is restricted to the selected `document_id`; stale chunk IDs from a retried generation are recorded for cleanup recovery.
 
-The first upload for a filename adopts the previous filename hash as a migration bridge, then records it in the registry. Existing vectors are not reset or globally migrated. Reupload that filename to replace the registered document. To create a second logical document with the same filename, send the multipart form field `new_document=true`; subsequent updates must include that returned `document_id`. If a filename already has multiple registered documents, upload returns HTTP 409 with their IDs instead of guessing. The UI's normal upload remains unchanged for unambiguous filenames. `DELETE /api/ingest/{document_id}` using `X-Admin-Key` removes that document's vectors, records a registry tombstone so delayed legacy vectors stay hidden, and removes its versioned local uploads.
+The first upload for a filename adopts the previous filename hash as a migration bridge, then records it in the registry. Existing vectors are not reset or globally migrated. Reupload that filename to replace the registered document. To create a second logical document with the same filename, send the multipart form field `new_document=true`; subsequent updates must include that returned `document_id`. If a filename already has multiple registered documents, upload returns HTTP 409 with their IDs instead of guessing. The UI's normal upload remains unchanged for unambiguous filenames. `DELETE /api/ingest/{document_id}` requires an authenticated admin session and removes that document's vectors, records a registry tombstone so delayed legacy vectors stay hidden, and removes its versioned local uploads.
 
 The registry and upload files must be on persistent storage and backed up together. SQLite locking is intended for a single-host app. Before running multiple app replicas, migrate the registry to a shared transactional database with cross-process advisory locking; the active pointer and Pinecone writes cannot participate in one distributed transaction. A process crash after activation but before cleanup is safe for retrieval: the registry continues to select the new generation and the next successful replacement retries document-scoped cleanup. Legacy vectors without `document_id` remain available for compatibility and require an explicit inventory/migration before they can be safely associated with a document.
 
@@ -289,7 +300,7 @@ for credentials):
 
 - Required credentials: `OPENROUTER_API_KEY`, `PINECONE_API_KEY`,
   `OCR_SPACE_API_KEY`,
-  `ADMIN_API_KEY`.
+  `ADMIN_EMAIL` for admin access.
 - `TAVILY_API_KEY` is required when web search/fallback is enabled; set it for
   the current application configuration.
 - Set `APP_ENV=production` and retain the existing `PINECONE_INDEX_NAME` and

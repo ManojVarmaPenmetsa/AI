@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     google_client_secret: str = ""
     google_redirect_uri: str = "http://localhost:8000/auth/google/callback"
     session_secret: str = ""
+    admin_email: str = ""
 
     openrouter_api_key: str = ""
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
@@ -39,7 +40,6 @@ class Settings(BaseSettings):
     ocr_timeout_seconds: int = 20
     tavily_api_key: str = ""
     pinecone_api_key: str = ""
-    admin_api_key: str = ""
     pinecone_index_name: str = "fde-it-support-rag"
     pinecone_namespace: str = "company-it-kb"
 

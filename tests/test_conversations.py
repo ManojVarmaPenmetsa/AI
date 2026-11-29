@@ -12,6 +12,7 @@ from langchain_core.messages import AIMessage
 from app.core.config import get_settings
 from app import main as app_main
 from app.rag import workflow
+from app.services.authentication import SESSION_COOKIE_NAME
 
 
 class FakeRouter:
@@ -46,6 +47,14 @@ class FakeServiceError(Exception):
 
 
 class ConversationPersistenceTests(unittest.TestCase):
+    @staticmethod
+    def authenticate(client: TestClient, *, email: str, subject: str) -> str:
+        store = client.app.state.authentication_store
+        user = store.create_or_update_user({"sub": subject, "email": email})
+        session_id, _ = store.create_session(user["id"])
+        client.cookies.set(SESSION_COOKIE_NAME, session_id)
+        return session_id
+
     def test_chat_translates_rate_limit_to_safe_retryable_http_error(self):
         cases = (
             (
@@ -73,6 +82,9 @@ class ConversationPersistenceTests(unittest.TestCase):
                     patch("app.api.routes.write_audit"),
                 ):
                     with TestClient(app_main.create_app()) as client:
+                        self.authenticate(
+                            client, email="chat-user@example.test", subject="chat-user"
+                        )
                         response = client.post("/api/chat", json={"question": "Test question"})
                 self.assertEqual(response.status_code, 429)
                 self.assertIn(expected_message, response.json()["detail"])
@@ -94,6 +106,9 @@ class ConversationPersistenceTests(unittest.TestCase):
                 patch("app.api.routes.write_audit"),
             ):
                 with TestClient(app_main.create_app()) as client:
+                    self.authenticate(
+                        client, email="chat-user@example.test", subject="chat-user"
+                    )
                     response = client.post("/api/chat", json={"question": "Test question"})
             self.assertEqual(response.status_code, 503)
             self.assertIn("temporarily unavailable", response.json()["detail"])
@@ -118,6 +133,9 @@ class ConversationPersistenceTests(unittest.TestCase):
             ):
                 first_app = app_main.create_app()
                 with TestClient(first_app) as client:
+                    first_session = self.authenticate(
+                        client, email="first-user@example.test", subject="first-user"
+                    )
                     created = client.post("/api/conversations")
                     self.assertEqual(created.status_code, 201)
                     first_id = created.json()["conversation_id"]
@@ -139,7 +157,10 @@ class ConversationPersistenceTests(unittest.TestCase):
                         "resolved standalone follow-up",
                     )
                     self.assertIn("User: How do I reset my password?", fake_llm.prompts[-2])
-                    self.assertIn("Assistant: A stable mocked answer", fake_llm.prompts[-2])
+                    # Assistant replies can contain facts from private KB sources.
+                    # Keep them out of query rewriting because that query may be
+                    # sent to the external web search provider on fallback.
+                    self.assertNotIn("Assistant: A stable mocked answer", fake_llm.prompts[-2])
 
                     history = client.get(f"/api/conversations/{first_id}")
                     self.assertEqual(history.status_code, 200)
@@ -151,16 +172,19 @@ class ConversationPersistenceTests(unittest.TestCase):
                         history.json()["messages"][2]["content"],
                         "What if that doesn't work?",
                     )
-                    owner_cookie = client.cookies.get("conversation_owner")
-
                     second_id = client.post("/api/conversations").json()["conversation_id"]
                     self.assertNotEqual(first_id, second_id)
 
                 with TestClient(app_main.create_app()) as other_client:
-                    other_client.cookies.set("conversation_owner", "different-owner")
+                    self.authenticate(
+                        other_client, email="second-user@example.test", subject="second-user"
+                    )
                     denied = other_client.get(f"/api/conversations/{first_id}")
-                    self.assertEqual(denied.status_code, 404)
-                    other_client.cookies.set("conversation_owner", owner_cookie)
+                    self.assertEqual(denied.status_code, 403)
+                    other_client.cookies.set("conversation_owner", "legacy-cookie-value")
+                    still_denied = other_client.get(f"/api/conversations/{first_id}")
+                    self.assertEqual(still_denied.status_code, 403)
+                    other_client.cookies.set(SESSION_COOKIE_NAME, first_session)
                     resumed = other_client.get(f"/api/conversations/{first_id}")
                     self.assertEqual(resumed.status_code, 200, resumed.text)
                     self.assertEqual(len(resumed.json()["messages"]), 4)
