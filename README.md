@@ -1,115 +1,464 @@
 # Agentic RAG IT Support Copilot
 
-An evidence-aware IT support assistant deployed on DigitalOcean. The FastAPI backend runs a LangGraph workflow that checks the company knowledge base first, evaluates the retrieved evidence, and uses Tavily web search only when internal evidence is insufficient. A browser UI displays the response, its source citations, and the agent's decision trace.
+An authenticated IT-support copilot implemented as a FastAPI application. The browser UI sends questions to a server-side LangGraph workflow. The workflow resolves conversation context, routes greetings separately from knowledge questions, searches the private Pinecone knowledge base first, grades the retrieved evidence, and falls back to Tavily web search with a bounded rewrite retry when private evidence is insufficient.
 
-This project is designed for a hosted deployment and can also be run locally for development. It is intentionally lightweight, easy to configure, and suitable for experimenting with grounded answers, retrieval quality, and evidence-based fallback behavior.
+Administrators can upload PDF, TXT, Markdown, and DOCX documents. PDF ingestion extracts page text and tables, optionally calls OCR.space for rendered pages, optionally calls an OpenAI-compatible vision model for selected visual pages, chunks the resulting documents, creates local Hugging Face embeddings, upserts vectors to Pinecone, verifies them by ID and metadata, and activates a new document generation only after verification. Conversation/checkpoint data, audit records, and document lifecycle data are stored in separate SQLite databases.
 
-The repository also contains [Agentic_RAG.ipynb](./Agentic_RAG.ipynb), the instructor-style notebook demo from which the workflow was developed.
+The repository contains the application code, browser assets, sample knowledge-base files, unit tests, and a deterministic/offline RAG evaluation harness. It does not contain a separate frontend build system or a queue worker.
 
-## Quick start
+## Project objectives
 
-The application is deployed on DigitalOcean, but the repository can also be run locally for development and testing.
+- Prefer answers grounded in the private company knowledge base.
+- Keep retrieval access-controlled by the authenticated application role and document classification.
+- Preserve conversation continuity through LangGraph checkpoints.
+- Fall back to public web evidence only when private evidence is weak.
+- Abstain when bounded retrieval and web-search attempts do not produce sufficient evidence.
+- Make document replacement safe by staging, verifying, and activating generations atomically in the registry.
+- Retain operational audit metadata without storing new question text or document contents.
 
-1. Create and activate a Python environment.
-2. Install dependencies with `python -m pip install -r requirements.txt`.
-3. Copy `.env.example` to `.env` (or use `.conda_env/.env`) and populate the required keys.
-4. Index the sample knowledge base with `python ingest_sample_kb.py`.
-5. Start the app with `python run.py`.
-6. Open `http://127.0.0.1:8080` in the browser for local development.
+## Key features
 
-The app exposes the chat UI, health endpoint, and FastAPI docs at `/docs`.
+- Google OpenID Connect login with Authlib.
+- Opaque, hashed, server-side application sessions in SQLite.
+- `user` and `admin` roles derived from the configured `ADMIN_EMAIL`.
+- Browser chat UI with conversation resume, citations, source label, and workflow trace.
+- LangGraph routing for direct conversational answers and IT-support questions.
+- Local normalized Hugging Face embeddings with a 384-dimensional default model.
+- Pinecone retrieval filtered to active document generations and allowed access levels.
+- Evidence grading with exact supporting chunk IDs.
+- Tavily web fallback and one bounded query-rewrite retry by default.
+- PDF text/table extraction, OCR.space integration, and selective vision-model analysis.
+- Document registry with document IDs, content versions, generations, active pointers, access levels, and deletion tombstones.
+- Pinecone fetch-and-metadata verification before generation activation.
+- Admin-only audit dashboard and document access review controls.
+- Unit tests and an offline/live evaluation harness.
 
-## Features
+## Technology stack
 
-- Chat interface with example IT support questions.
-- LangGraph routing for direct messages and IT questions.
-- Pinecone retrieval with local Hugging Face embeddings.
-- Evidence grading, Tavily web fallback, and a bounded query-rewrite retry.
-- Answers with source labels, citations, and a workflow trace.
-- Persistent conversations with browser refresh and backend restart recovery.
-- Authenticated PDF, TXT, Markdown, and DOCX ingestion with page-aware OCR and opt-in visual descriptions.
-- SQLite audit records for questions, selected source, and workflow trace.
-- Health endpoint and FastAPI interactive API documentation.
-
-## Workflow
-
-```text
-Question
-   |
-   v
-Route: direct conversation or IT support
-   |-- direct --------------------------> Direct answer
-   |
-   v
-Retrieve from Pinecone company KB
-   |
-   v
-Grade private evidence
-   |-- good ----------------------------> Grounded private-KB answer
-   |
-   v
-Search Tavily and grade web evidence
-   |-- good ----------------------------> Grounded web answer with citations
-   |-- weak --> Rewrite query and retry (bounded)
-                    |
-                    v
-             Insufficient-evidence response
-```
-
-## Technology
-
-| Component | Technology |
+| Area | Implementation |
 | --- | --- |
-| Web application and API | FastAPI, Uvicorn, Jinja2 |
-| User interface | HTML, CSS, JavaScript |
-| Agent orchestration | LangGraph |
-| Chat model | OpenRouter through `ChatOpenAI` |
-| Embeddings | Hugging Face `sentence-transformers/all-MiniLM-L6-v2` (384 dimensions) |
-| Vector database | Pinecone |
-| Web search fallback | Tavily |
-| Conversation ownership and LangGraph checkpoints | SQLite |
-| Audit storage | Separate SQLite database |
+| HTTP application | FastAPI, Uvicorn, Starlette `SessionMiddleware` |
+| HTML/UI | Jinja2 template, browser JavaScript, CSS; no frontend bundler |
+| Authentication | Google OIDC through Authlib; application sessions in SQLite |
+| Workflow | LangGraph `StateGraph` with `MessagesState`-based `AgentState` |
+| Chat and grading model | `ChatOpenAI` pointed at the configured OpenAI-compatible/OpenRouter endpoint |
+| Embeddings | `HuggingFaceEmbeddings`, default `sentence-transformers/all-MiniLM-L6-v2` |
+| Vector store | Pinecone through `PineconeVectorStore` |
+| Web search | `TavilySearch` |
+| PDF/text processing | PyMuPDF, `PyPDFLoader`, `TextLoader`, `python-docx`, `RecursiveCharacterTextSplitter` |
+| OCR | OCR.space HTTP API, when `OCR_PROVIDER=ocr_space` |
+| Packaging/deployment | `requirements.txt`, root `Dockerfile`, `run.py` |
 
-Hugging Face embeddings run locally after the model is downloaded; this avoids a paid embedding API. OpenRouter, Tavily, and Pinecone are separate services and may have usage limits or charges depending on your account and plan.
+## High-level architecture
 
-## Design decisions
+```mermaid
+flowchart LR
+    U[User]
+    B[Browser frontend\ntemplates/index.html\nstatic/js/app.js]
+    F[FastAPI app\napp/main.py]
+    A[Authentication\nGoogle OIDC + app sessions]
+    R[API routes\napp/api/auth.py\napp/api/routes.py]
+    C[Conversation service\nconversations.db]
+    G[LangGraph workflow\napp/rag/workflow.py]
+    E[Hugging Face embeddings\nlocal model]
+    P[(Pinecone\nindex and namespace)]
+    L[LLM provider\nOpenAI-compatible/OpenRouter]
+    T[Tavily web search]
+    I[Document ingestion\napp/services/ingestion.py]
+    O[OCR.space\noptional]
+    V[Vision model\noptional OpenAI-compatible endpoint]
+    D[(SQLite document registry\ndocument_registry.db)]
+    Q[(SQLite audit DB\naudit.db)]
+    Google[Google OIDC]
 
-- **Prefer internal evidence.** The graph searches the private knowledge base first and grades the retrieved evidence. It uses Tavily only when private evidence is insufficient, then retries with one rewritten query before abstaining. This keeps answers tied to company material when available and bounds fallback cost and latency.
-- **Keep embedding generation local.** The Hugging Face embedding model avoids sending document text to a separate embedding API. The chat and optional visual analysis use OpenRouter, web fallback uses Tavily, and vectors are stored in Pinecone; review those data flows for your organization's requirements.
-- **Treat OCR and visual analysis as separate jobs.** PDF text and tables are extracted directly first. OCR.space handles rendered pages with little selectable text and embedded image text; the vision model is reserved for selected diagrams, screenshots, charts, and other visual information. This avoids sending every page as an image and allows selectable text/OCR to remain indexed when vision is unavailable.
-- **Use OCR.space for scanned text.** The OCR.space free API receives selected page images over HTTPS and extracts visible text. The application sends one page or embedded image per request and bounds the file size to the configured free-tier limit. OCR is subject to the provider's quotas and availability; it does not interpret diagrams. The optional Gemma/OpenRouter vision path handles visual structure separately.
-- **Activate document replacements only after verification.** Each upload is parsed and chunked as a new generation, upserted to Pinecone, and fetched back before the registry switches the active generation. If parsing or verification fails, the previous active generation remains available. Cleanup is scoped to that document.
-- **Keep audit data useful while limiting content retention.** New chat audit rows retain outcome, source references, timings, and question length, not the question text. Ingestion audit rows retain status and safe diagnostics, not document contents or model responses.
-- **Use SQLite for a simple single-host deployment.** SQLite keeps local development and single-host state operationally simple. It does not provide shared state or cross-host locking; use managed shared storage before scaling to multiple instances. See the [DigitalOcean App Platform production notes](#digitalocean-app-platform-production-notes).
-
-## Project structure
-
-```text
-.
-├── app/
-│   ├── api/routes.py          # Health, chat, and authenticated ingestion endpoints
-│   ├── core/                  # Settings and logging
-│   ├── rag/                   # LangGraph workflow, state, and Pinecone integration
-│   ├── services/              # Document loading/chunking and SQLite audit
-│   └── main.py                # FastAPI application and UI route
-├── data/
-│   └── sample_kb/             # Sample IT handbook and service-desk runbook
-├── static/                    # Browser CSS and JavaScript
-├── templates/index.html       # Chat and document-ingestion interface
-├── uploads/                   # Local uploaded documents (not committed)
-├── Agentic_RAG.ipynb          # Notebook demonstration
-├── ingest_sample_kb.py        # Index the sample knowledge base
-├── run.py                     # Start the local web application
-└── requirements.txt
+    U --> B
+    B -->|HTTP/fetch + session cookie| F
+    F --> A
+    A -->|OIDC redirect/callback| Google
+    F --> R
+    R --> C
+    R --> G
+    G -->|chat, routing, grading, answer| L
+    G -->|embedding + vector query| E
+    E --> P
+    G -->|fallback search| T
+    R -->|admin upload| I
+    I --> O
+    I --> V
+    I --> E
+    I --> P
+    I --> D
+    R --> Q
+    C -->|LangGraph checkpoints| C
 ```
 
-## Requirements and setup
+The browser does not call Pinecone, the LLM provider, Tavily, OCR.space, the vision endpoint, or SQLite directly. Those interactions occur in the backend process or its service integrations.
 
-- Python 3.12 recommended.
-- Conda, or another Python environment manager.
-- API keys for OpenRouter and Pinecone; a Tavily key is needed when the graph uses web fallback.
+## Architecture explanation
 
-From the repository root, create and activate an environment and install dependencies:
+### Startup and initialization
+
+Importing `app.main` creates the module-level `app` by calling `create_app()`. `create_app()` configures logging, reads cached settings from `app/core/config.py`, creates a FastAPI instance, conditionally installs the signed short-lived `google_oauth_transaction` cookie middleware when `SESSION_SECRET` is at least 32 characters, installs the request-ID middleware, includes the API and auth routers, mounts `/static`, and registers the `/` Jinja2 page route.
+
+The FastAPI lifespan runs on startup. It calls `app.services.audit.init_db()`, opens the conversation SQLite connection, constructs and sets up `SqliteSaver` with `JsonPlusSerializer`, initializes `AuthenticationStore`, creates `DocumentRegistry`, and compiles the application graph through `app.rag.workflow.build_graph(checkpointer=checkpointer)`. These objects are placed on `app.state`. The conversation connection is closed during lifespan shutdown. Audit initialization failures are logged and do not prevent the rest of startup from being attempted.
+
+`run.py` starts `uvicorn` with `app.main:app`, host `127.0.0.1`, port `8080`, and reload enabled. The container command uses `0.0.0.0` and the `PORT` environment variable, defaulting to `8080`.
+
+### Frontend and browser-to-backend communication
+
+`templates/index.html` is rendered at `/`. It references `/static/css/style.css` and `/static/js/app.js`. The JavaScript first calls `GET /api/auth/me`; unauthenticated users see the Google sign-in gate, while authenticated users see the chat shell. The browser stores only the conversation ID in `localStorage`; the application session is an HttpOnly cookie named `copilot_session`.
+
+The browser creates or resumes a conversation through `/api/conversations` and `/api/conversations/{conversation_id}`, posts questions to `/api/chat`, renders `answer`, `source_used`, `citations`, and `trace`, and sends the conversation ID on subsequent questions. Admin controls call the document and audit endpoints. Citation URLs are validated both in `app/api/routes.py` and in the browser before they become links.
+
+### FastAPI routes and services
+
+`app/api/routes.py` owns the `/api` router. It validates Pydantic request bodies, applies authentication dependencies, checks conversation ownership, invokes the RAG workflow, writes query/ingestion audit records, and translates provider or replacement failures into HTTP responses. `app/api/auth.py` owns Google login, callback, logout, the current-user endpoint, and the reusable `require_authenticated_user` and `require_admin_user` dependencies.
+
+The route layer delegates conversation persistence to `app/services/conversations.py`, document lifecycle operations to `app/services/document_registry.py` and `app/services/document_replacement.py`, parsing/chunking to `app/services/ingestion.py`, vector operations to `app/rag/vectorstore.py`, and audit persistence to `app/services/audit.py`.
+
+### Authentication, authorization, and sessions
+
+`app/api/auth.py` registers a Google OIDC client with `openid email profile` scope and PKCE method `S256`. `/auth/google/login` validates the OAuth configuration and redirect URI before starting the redirect. `/auth/google/callback` exchanges the authorization response, requires `userinfo`, requires `email_verified is True`, requires `sub` and `email`, calls `AuthenticationStore.create_or_update_user()`, creates an opaque session with `AuthenticationStore.create_session()`, and sets the raw session token in the HttpOnly `copilot_session` cookie.
+
+The signed `google_oauth_transaction` cookie contains only the short-lived Authlib state/nonce/PKCE transaction. Google access tokens are not stored by this application. `AuthenticationStore` hashes the opaque session token with SHA-256 and stores only the hash in `app_sessions`. Session lookup hashes the cookie value, joins it to `app_users`, and checks expiry. Logout deletes the server-side session and clears the cookie.
+
+`AuthenticationStore.initialize()` creates or migrates `app_users` and `app_sessions` and makes the normalized configured `ADMIN_EMAIL` authoritative: the matching email receives `admin`, while other accounts receive `user`. `require_admin_user()` checks the stored role, not browser input. Conversation, ingestion, document-management, and audit routes use these dependencies as shown in the API table below.
+
+### Conversations and LangGraph state
+
+`POST /api/conversations` calls `create_conversation()` and stores a UUID `thread_id` with the authenticated `user_id`. The same SQLite connection is passed to LangGraph `SqliteSaver`, which persists graph checkpoints for that thread. `GET /api/conversations/{conversation_id}` first looks up the owner with `conversation_user_id()`, rejects missing or foreign conversations, and then calls `read_messages()` against the graph checkpoint to return human and AI message content.
+
+`ask()` initializes `AgentState` with the current question, a `HumanMessage`, `authorization_role`, retry counters, trace, citations, retrieval result fields, and timing fields. When a thread ID is supplied, the compiled graph invokes with `configurable.thread_id`, allowing prior checkpointed messages to participate in context and persistence.
+
+The graph nodes are `resolve_query`, `route_question`, `retrieve_kb`, `grade_kb`, `search_web`, `grade_web`, `rewrite_query`, `generate_from_kb`, `generate_from_web`, `direct_answer`, and `insufficient`. Each node is wrapped by `_timed_node()` to accumulate stage timings.
+
+`resolve_query()` uses prior user turns to rewrite a follow-up into a standalone retrieval query when needed. `route_question()` sends simple greetings in a fixed set directly to `direct_answer`; other messages are classified by structured LLM output as `kb` or `direct`. `retrieve_kb()` obtains a role-filtered retriever, invokes it, and applies `rerank_exact_identifiers()` to promote exact technical identifiers. `grade_kb()` requires a structured `good` grade plus exact retrieved chunk IDs before accepting evidence. A good private grade reaches `generate_from_kb()`; a weak grade reaches `search_web()`.
+
+`search_web()` calls Tavily with the current query and records web titles, URLs, content, and citations. `grade_web()` evaluates the returned public evidence. A good grade reaches `generate_from_web()`. A weak grade reaches `rewrite_query()` only while `retry_count < settings.max_retries`; the rewritten query returns to private retrieval, then can repeat the web branch until the limit is reached. The terminal `insufficient()` node returns the fixed abstention message. By default `MAX_RETRIES` is `1`, but the setting controls the bound.
+
+Answer prompts explicitly treat user, retrieved, OCR, visual, and web material as untrusted reference content. Private answers are instructed to cite supplied markers such as `[C1]`; `generate_from_kb()` removes markers that do not correspond to generated citation IDs. The route layer separately rejects unsafe citation URLs and strips credentials, fragments, and query strings from web-reference audit links.
+
+## Runtime question sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant User
+    participant Browser as Browser JS
+    participant API as POST /api/chat
+    participant Auth as require_authenticated_user
+    participant Conv as conversations.db
+    participant Graph as LangGraph
+    participant LLM as LLM provider
+    participant Registry as DocumentRegistry
+    participant Embed as HuggingFace embeddings
+    participant Pine as Pinecone
+    participant Tavily as Tavily
+    participant Audit as audit.db
+
+    User->>Browser: Submit question
+    Browser->>API: POST /api/chat(question, conversation_id?)
+    API->>Auth: Read copilot_session and resolve user
+    alt Missing or expired session
+        Auth-->>API: 401 Authentication required
+        API-->>Browser: 401 error
+    else Authenticated
+        API->>Conv: Create thread or load owner
+        alt Missing conversation
+            Conv-->>API: 404
+            API-->>Browser: 404 error
+        else Foreign conversation
+            Conv-->>API: Owner differs
+            API-->>Browser: 403 error
+        else Owned or new conversation
+            API->>Graph: ask(question, thread_id, access_role)
+            Graph->>Graph: resolve_query from prior user turns
+            Graph->>LLM: Route question as kb/direct
+            alt Greeting or direct route
+                Graph->>LLM: Generate conversational answer
+                LLM-->>Graph: Direct answer
+            else KB route
+                Graph->>Registry: Build active-generation/access filter
+                Registry-->>Graph: Exact active generation clauses
+                Graph->>Embed: Embed retrieval query locally
+                Embed->>Pine: Query namespace with role filter
+                Pine-->>Graph: Candidate chunks
+                Graph->>LLM: Grade private evidence and chunk IDs
+                alt Good private evidence
+                    Graph->>LLM: Generate cited private-KB answer
+                    LLM-->>Graph: Answer + private citations
+                else Weak private evidence
+                    Graph->>Tavily: Search current query
+                    Tavily-->>Graph: Web answer/results/URLs
+                    Graph->>LLM: Grade web evidence
+                    alt Good web evidence
+                        Graph->>LLM: Generate external-evidence answer
+                        LLM-->>Graph: Answer + web citations
+                    else Weak web evidence and retry remains
+                        Graph->>LLM: Rewrite query
+                        Graph-->>Graph: Return to private retrieval
+                    else Weak web evidence after retry limit
+                        Graph->>Graph: insufficient()
+                    end
+                end
+            end
+            Graph-->>API: Answer, source, citations, trace, timings
+            API->>Audit: write_audit metadata and safe trace
+            Note over Audit: New query rows keep question_chars, not question text
+            API-->>Browser: JSON response with conversation_id
+            Browser->>Browser: Render answer, citations, trace, source
+        end
+    end
+```
+
+The graph's private retrieval call is indirect: `workflow.retrieve_kb()` calls `get_retriever()`, which creates a `DocumentRegistry` instance to obtain the filter and then creates/reuses the Pinecone vector store. The LangChain retriever handles embedding and Pinecone querying. The sequence shows the logical embedding and vector-query steps inside that abstraction.
+
+## Document ingestion sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Admin
+    participant Browser
+    participant API as POST /api/ingest
+    participant Auth as require_admin_user
+    participant Registry as DocumentRegistry
+    participant Replace as replace_document
+    participant Parse as ingest_file
+    participant OCR as OCR.space
+    participant Vision as Vision model
+    participant Embed as HuggingFace embeddings
+    participant Pine as Pinecone
+    participant Audit as audit.db
+
+    Admin->>Browser: Select PDF/TXT/MD/DOCX and access level
+    Browser->>API: Multipart upload
+    API->>Auth: Resolve session and stored admin role
+    alt Not authenticated or not admin
+        Auth-->>API: 401 or 403
+        API-->>Browser: Reject upload
+    else Admin
+        API->>API: Validate filename, extension, non-empty bytes, display name, access level
+        API->>Registry: resolve_document(filename, document_id/new_document)
+        alt Multiple filename matches
+            Registry-->>API: AmbiguousDocumentError
+            API-->>Browser: 409 with document IDs
+        else Registered or new document
+            API->>API: Save versioned local upload under uploads/document_id/content_hash.ext
+            API->>Replace: replace_document(...)
+            Replace->>Registry: Acquire per-document ingestion lock
+            Replace->>Registry: begin_generation(document_id, content_version)
+            Replace->>Parse: ingest_file(path, document_id, generation_id)
+            alt PDF
+                Parse->>Parse: Extract page text and PyMuPDF tables
+                opt Low-text page or embedded image text
+                    Parse->>OCR: Submit bounded rendered page/image
+                    OCR-->>Parse: OCR text or categorized warning
+                end
+                opt Visual page candidate and vision configured
+                    Parse->>Vision: Submit bounded rendered page image
+                    Vision-->>Parse: Visual description or warning
+                end
+            else TXT/MD/DOCX
+                Parse->>Parse: TextLoader or python-docx paragraphs/tables
+            end
+            Parse-->>Replace: IngestionResult and warnings
+            Replace->>Replace: RecursiveCharacterTextSplitter, metadata, deterministic chunk IDs
+            Replace->>Registry: Mark expected chunk IDs and pending status
+            Replace->>Embed: Generate embeddings through vector store
+            Embed->>Pine: Upsert chunk IDs and metadata
+            Pine-->>Replace: Returned IDs
+            Replace->>Pine: Fetch every expected ID in batches
+            Pine-->>Replace: Vectors and metadata
+            alt Missing or mismatched vector metadata
+                Replace->>Registry: Mark generation upsert/activation failure
+                Replace-->>API: ReplacementError
+                API->>Audit: Failed ingestion record
+                API-->>Browser: 422/502; previous active generation remains active
+            else Verified
+                Replace->>Registry: Activate generation in SQLite transaction
+                Registry-->>Replace: New active_generation_id
+                Replace->>Pine: Delete stale/inactive vectors for this document
+                alt Cleanup fails
+                    Replace->>Registry: Keep new generation active; mark cleanup pending
+                else Cleanup succeeds
+                    Replace->>Registry: Clear stale IDs and mark active
+                end
+                Replace-->>API: Result, counts, statuses, warnings
+                API->>Audit: Completed/partial ingestion record
+                API-->>Browser: JSON indexing result
+            end
+        end
+    end
+```
+
+### Document replacement and access classification
+
+Replacement is part of `/api/ingest`; there is no separate replacement endpoint. `DocumentRegistry.resolve_document()` reuses an unambiguous filename's document ID unless `new_document=true`, adopts a legacy filename-hash ID on first use when available, and returns `409` when multiple registered documents make a filename ambiguous. A request with an explicit `document_id` targets that logical document.
+
+`replace_document()` stages a new generation under `document_generations`. It parses and chunks before upserting. If nondeterministic OCR/vision output changes the chunk IDs across a resumable attempt, `rotate_generation()` abandons the prior attempt and creates a fresh generation. Pinecone verification requires all expected IDs and matching `document_id`, `generation_id`, `source_filename`, `access_level`, and page metadata where present. Only then does `activate_generation()` supersede the old active generation and update the document pointer. A parse, upsert, or activation failure leaves the previous active generation selected. Cleanup failure is reported as `cleanup_pending` after the new generation is already active.
+
+Changing an active document's access classification is handled by `change_document_access_level()`. It acquires the registry and access-control locks, first changes the registry classification to `pending_review` so both user roles exclude the document, verifies and updates every active-generation vector's `access_level`, then stores the target classification. If vector verification or update fails, the document remains pending rather than being partially visible. `DELETE /api/ingest/{document_id}` deletes Pinecone vectors by `document_id`, marks the registry row deleted, and removes versioned local upload files when possible.
+
+## Authentication sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Browser
+    participant App as FastAPI/auth.py
+    participant Google as Google OIDC
+    participant Store as AuthenticationStore
+    participant DB as conversations.db
+
+    Browser->>App: GET /auth/google/login
+    App->>App: _require_oauth_configuration and redirect validation
+    App->>Google: authorize_redirect with OIDC scope and PKCE S256
+    Google-->>Browser: Redirect to Google consent
+    Browser->>Google: Authenticate and approve
+    Google-->>Browser: Redirect with authorization response
+    Browser->>App: GET /auth/google/callback
+    App->>Google: authorize_access_token(request)
+    Google-->>App: Token with userinfo claims
+    App->>App: Require userinfo, verified email, sub, and email
+    App->>Store: create_or_update_user(claims, ADMIN_EMAIL)
+    Store->>DB: Upsert app_users and set role from configured email
+    DB-->>Store: Application user
+    App->>Store: create_session(user_id)
+    Store->>DB: Delete expired sessions; insert SHA-256 session hash
+    DB-->>Store: Session lifetime
+    Store-->>App: Raw opaque session token
+    App-->>Browser: 303 / with HttpOnly copilot_session cookie
+    Browser->>App: GET /api/auth/me or protected API
+    App->>Store: Hash cookie and resolve non-expired user
+    Store->>DB: Join app_sessions to app_users
+    DB-->>Store: User and stored role
+    Store-->>App: Authenticated user or none
+    alt Protected admin route and role is not admin
+        App-->>Browser: 403 Administrator access required
+    else Logout
+        Browser->>App: POST /auth/logout
+        App->>Store: delete_session(cookie)
+        Store->>DB: Delete hashed session row
+        App-->>Browser: 303 / and deleted cookie
+    end
+```
+
+PKCE is configured through Authlib's `code_challenge_method: S256`. The application does not implement a separate PKCE verifier or nonce store; Authlib uses the signed short-lived `google_oauth_transaction` session cookie for the OAuth transaction. There is no separate authentication middleware class; FastAPI dependency functions perform protected-route checks.
+
+## Codebase Architecture and Responsibilities
+
+| File | Class / Function | Responsibility | Calls / Communicates With |
+| --- | --- | --- | --- |
+| `app/main.py` | `create_app`, lifespan, `app` | Builds FastAPI, middleware, routers, static/template serving, startup state, graph/checkpointer | `get_settings`, `init_db`, `open_conversation_store`, `AuthenticationStore`, `DocumentRegistry`, `build_graph`, `SqliteSaver` |
+| `app/core/config.py` | `Settings`, `get_settings` | Loads typed configuration from `.conda_env/.env` then `.env` with defaults | Pydantic settings; all services read cached settings |
+| `app/core/logging.py` | `configure_logging` | Configures process logging format and INFO level | Python `logging` |
+| `app/api/auth.py` | `google_login`, `google_callback`, `logout`, `current_user` | Google OIDC lifecycle and session cookie handling | Authlib/Google, `AuthenticationStore` |
+| `app/api/auth.py` | `require_authenticated_user`, `require_admin_user` | Resolve server session and enforce stored role | `AuthenticationStore` via `request.app.state` |
+| `app/api/routes.py` | `health`, `chat`, conversation routes | Health, question handling, ownership checks, workflow invocation, query audit | `ask`, conversation service, audit service |
+| `app/api/routes.py` | `ingest`, document admin routes | Upload validation, document resolution, replacement, access/name changes, deletion | `replace_document`, `DocumentRegistry`, vectorstore, audit |
+| `app/api/routes.py` | `_safe_citation_url`, `_safe_chat_citations`, `_safe_web_references` | Validate and reduce URLs before browser or audit exposure | `urllib.parse`; browser receives sanitized citations |
+| `app/services/authentication.py` | `AuthenticationStore` | Creates `app_users`/`app_sessions`, hashes tokens, resolves users, expires/deletes sessions | SQLite `CONVERSATION_DB_PATH` |
+| `app/services/conversations.py` | `open_conversation_store`, `create_conversation`, `conversation_user_id`, `read_messages` | Conversation ownership registry and checkpoint message projection | SQLite conversation DB; compiled LangGraph |
+| `app/services/audit.py` | `init_db`, `write_audit`, `write_ingestion_audit`, listing/metrics functions | Additive audit schema/migrations, safe metadata persistence, admin reporting | SQLite `AUDIT_DB_PATH`; routes |
+| `app/services/document_registry.py` | `DocumentRegistry` | Document identity, generations, access levels, active pointer, locks, tombstones | SQLite `DOCUMENT_REGISTRY_DB_PATH`; vectorstore filter/verification |
+| `app/services/document_registry.py` | `access_control_lock`, `validate_access_level` | Process-wide coordination and access-level validation | Replacement/access update paths |
+| `app/services/document_replacement.py` | `replace_document` | Stages, parses, chunks, upserts, verifies, activates, and cleans one generation | Registry, ingestion, vectorstore |
+| `app/services/document_replacement.py` | `change_document_access_level` | Fails closed while updating registry/vector metadata | Registry and vectorstore |
+| `app/services/ingestion.py` | `ingest_file`, `chunk_documents` | File-type parsing, PDF page/table extraction, OCR/vision, metadata, chunk IDs | PyMuPDF, loaders, DOCX, OCR.space, vision `ChatOpenAI`, text splitter |
+| `app/services/ingestion.py` | `stable_document_id`, `content_version` | Deterministic filename identity bridge and SHA-256 content version | Registry and upload flow |
+| `app/rag/state.py` | `AgentState`, `RouteDecision`, `EvidenceGrade` | Typed graph state and structured LLM output schemas | LangGraph and workflow |
+| `app/rag/workflow.py` | `build_graph`, `ask` | Compiles and invokes LangGraph with optional checkpointer/thread | All graph nodes; `app.main` supplies checkpointer |
+| `app/rag/workflow.py` | `resolve_query`, `route_question`, `retrieve_kb`, `grade_kb` | Context resolution, route choice, private retrieval, evidence acceptance | LLM, registry filter, retriever |
+| `app/rag/workflow.py` | `search_web`, `grade_web`, `rewrite_query` | Tavily fallback, web grading, bounded retry | Tavily, LLM, graph routing |
+| `app/rag/workflow.py` | `generate_from_kb`, `generate_from_web`, `direct_answer`, `insufficient` | Terminal answer/abstention nodes and citation creation | LLM; graph messages/checkpoints |
+| `app/rag/vectorstore.py` | `get_embeddings`, `ensure_index`, `get_vectorstore`, `get_retriever` | Lazy embedding/vector-store setup, index dimension checks, role filter | Hugging Face, Pinecone, `DocumentRegistry` |
+| `app/rag/vectorstore.py` | `upsert_generation_documents`, `update_generation_access_level`, delete helpers | Metadata validation, Pinecone upsert/fetch verification, cleanup/update/delete | Pinecone index and registry generation IDs |
+| `templates/index.html` | UI markup | Login gate, chat, trace, upload/review modal, audit dashboard | `/static/js/app.js` and API routes |
+| `static/js/app.js` | `loadAuthenticationStatus`, `resumeConversation`, `askAgent` | Browser session gate, conversation resume, chat request/rendering | `/api/auth/me`, conversation endpoints, `/api/chat` |
+| `static/js/app.js` | `loadAdminDocuments`, upload handler, `loadAuditDashboard` | Admin document and audit UI | Admin document/audit API endpoints |
+| `ingest_sample_kb.py` | Module-level sample indexing flow | Reads configured sample directory and calls replacement for each configured file | `DocumentRegistry`, `replace_document`, Pinecone |
+| `evaluate_rag.py` and `app/evaluation/*` | `main`, `run_evaluation`, metrics | Offline fixture or explicitly confirmed live workflow evaluation | LangGraph workflow, fixture providers, optional Pinecone |
+| `reset_demo_knowledge_base.py` | Reset flow | Demo-only Pinecone namespace/vector and registry reset with confirmation | Pinecone, document registry DB |
+| `run.py` | Module entry point | Local Uvicorn runner | `app.main:app` |
+
+## Data flow and database architecture
+
+### Question data flow
+
+1. The browser sends a validated JSON `ChatRequest`: `question` is 1–3000 characters and `conversation_id` is optional.
+2. The route authenticates the cookie session, creates a conversation if necessary, or verifies that the supplied conversation belongs to the authenticated user.
+3. `ask()` adds the question to `AgentState` and invokes the compiled graph with the conversation thread ID.
+4. The graph may call the LLM for follow-up resolution, route classification, evidence grading, query rewriting, and answer generation. Retrieval calls local embeddings and Pinecone; fallback calls Tavily.
+5. The graph returns answer data, source, citations, trace, retrieval references, grades, retry counts, and timings.
+6. The route writes metadata to `query_audit` and returns the answer, source, trace, sanitized citations, rewritten query, and conversation ID. New audit rows store an empty `question` field and `question_chars`, not the question text.
+7. LangGraph checkpoint state and messages are persisted through `SqliteSaver`; the ownership row remains in the conversation database.
+
+### SQLite files and tables
+
+| Database setting/default | Tables | Responsibility and important fields |
+| --- | --- | --- |
+| `CONVERSATION_DB_PATH` / `data/conversations.db` | `conversations` | Thread ownership: `thread_id`, legacy `owner_hash`, `created_at`, `user_id`. The route authorizes against `user_id`. |
+| `CONVERSATION_DB_PATH` / `data/conversations.db` | LangGraph checkpointer tables created by `SqliteSaver` | Serialized graph checkpoints keyed by LangGraph thread/configuration. Exact internal table names are supplied by the installed checkpoint package rather than defined in this repository. |
+| `CONVERSATION_DB_PATH` / `data/conversations.db` | `app_users` | Google identity and server role: `id`, unique `google_sub`, `email`, `name`, `picture`, `role`, `created_at`. |
+| `CONVERSATION_DB_PATH` / `data/conversations.db` | `app_sessions` | Hashed opaque sessions: `session_hash`, `user_id`, `created_at`, `expires_at`. |
+| `AUDIT_DB_PATH` / `data/audit.db` | `query_audit` | Request outcome and operational metadata: `created_at`, `source_used`, `trace_json`, request/conversation IDs, route, retrieval/evidence JSON, fallback/retry counters, latency/timings, error fields, and `question_chars`. Legacy `question` remains in schema but new writes store an empty string. |
+| `AUDIT_DB_PATH` / `data/audit.db` | `ingestion_audit` | Upload outcome: document ID, filename, content version, status, vision status, diagnostics, request ID, latency, and error category. It does not store document contents. |
+| `DOCUMENT_REGISTRY_DB_PATH` / `data/document_registry.db` | `documents` | Durable logical document identity and active pointer: `document_id`, source/display names, `filename_key`, `active_generation_id`, `active_version`, `access_level`, `deleted`, timestamps. |
+| `DOCUMENT_REGISTRY_DB_PATH` / `data/document_registry.db` | `document_generations` | Version lifecycle: `generation_id`, `document_id`, `document_version`, `status`, expected/stale chunk ID JSON, warnings, timestamps. |
+| `DOCUMENT_REGISTRY_DB_PATH` / `data/document_registry.db` | `document_locks` | Leased per-document ingestion locks: `document_id`, `owner`, `expires_at`. |
+
+The registry is the source of truth for which generation is searchable. For role `user`, `active_generation_filter()` permits only active `shared` documents. For role `admin`, it permits active `shared` and `admin_only` documents. `pending_review`, deleted, inactive, unknown, and legacy vectors without an exact registered active generation are excluded by the current filter. Pinecone metadata connects vectors to registry rows through `document_id` and `generation_id`; `document_version`, `chunk_id`, source filename, page, content type, provenance, and access level provide additional identity and citation context.
+
+### Ingestion data flow
+
+The upload route reads the multipart body, validates supported suffixes and fields, computes a SHA-256 content version, and saves the source under `UPLOAD_DIR/document_id/version.ext`. `ingest_file()` creates base metadata, parses the file, adds page/content-type/provenance metadata, and returns an `IngestionResult`. PDF pages use selectable text and PyMuPDF table extraction first; low-text pages and embedded image text can be rendered for OCR; visual candidates can be rendered for the configured vision model. TXT/MD use `TextLoader`; DOCX paragraphs and tables use `python-docx`.
+
+`chunk_documents()` uses `RecursiveCharacterTextSplitter(chunk_size=900, chunk_overlap=120, add_start_index=True)`. It adds `page_number` where applicable and creates a SHA-256 chunk ID from document identity, version, generation, page/content metadata, offsets, provenance, and chunk content. `vectorstore._validate_chunk_metadata()` requires lifecycle and source metadata before any vector is indexed. `upsert_generation_documents()` confirms returned IDs and repeatedly fetches vectors in batches until every expected vector is visible or the 60-second verification deadline expires.
+
+## API reference
+
+Authentication is enforced by FastAPI dependencies where shown. The `admin` role is the server-stored role resolved from `ADMIN_EMAIL`; it is not accepted from browser input.
+
+| HTTP method | Endpoint | Authentication required | Authorization required | Implementation file | Purpose |
+| --- | --- | --- | --- | --- | --- |
+| `GET` | `/` | No | None | `app/main.py` | Render `templates/index.html`. |
+| `GET` | `/auth/google/login` | No | OAuth configuration | `app/api/auth.py` | Validate configuration and start Google OIDC redirect. |
+| `GET` | `/auth/google/callback` | OAuth transaction | Verified Google identity claims | `app/api/auth.py` | Exchange callback, upsert user, create session, redirect to `/`. |
+| `POST` | `/auth/logout` | No; deletes if present | None | `app/api/auth.py` | Invalidate server session and clear cookie. |
+| `GET` | `/api/auth/me` | No | None | `app/api/auth.py` | Return authenticated flag and safe user fields. |
+| `GET` | `/api/health` | No | None | `app/api/routes.py` | Return process-level `status` and `service`; it does not probe providers or databases. |
+| `POST` | `/api/conversations` | Yes | Authenticated user | `app/api/routes.py` | Create an owned conversation UUID. |
+| `GET` | `/api/conversations/{conversation_id}` | Yes | Conversation owner | `app/api/routes.py` | Return checkpointed human/assistant messages. |
+| `POST` | `/api/chat` | Yes | Conversation owner when ID supplied | `app/api/routes.py` | Invoke LangGraph and return answer/source/trace/citations. |
+| `POST` | `/api/ingest` | Yes | Admin | `app/api/routes.py` | Upload, parse, chunk, verify, and activate a document generation. Multipart fields include `file`, optional `document_id`, `new_document`, `access_level`, and `display_name`. |
+| `GET` | `/api/admin/documents` | Yes | Admin | `app/api/routes.py` | List non-deleted registered documents and active-generation status. |
+| `PATCH` | `/api/admin/documents/{document_id}/access-level` | Yes | Admin | `app/api/routes.py` | Reclassify active vectors with fail-closed verification. |
+| `PATCH` | `/api/admin/documents/{document_id}/display-name` | Yes | Admin | `app/api/routes.py` | Set a 1–160 character display name. |
+| `DELETE` | `/api/ingest/{document_id}` | Yes | Admin | `app/api/routes.py` | Delete document vectors, mark registry tombstone, and remove local version files when possible. |
+| `GET` | `/api/admin/audit` | Yes | Admin | `app/api/routes.py` | Paginated/filterable query audit history. |
+| `GET` | `/api/admin/audit/metrics` | Yes | Admin | `app/api/routes.py` | Query totals, failure rate, source counts, insufficient evidence, and latency metrics. |
+| `GET` | `/api/admin/audit/ingestion` | Yes | Admin | `app/api/routes.py` | Paginated/filterable ingestion audit history. |
+
+`POST /api/chat` returns `answer`, `source_used`, `trace`, `citations`, `rewritten_query`, and `conversation_id` on success. `ChatRequest` requires `question` length 1–3000 and accepts an optional conversation ID. Provider failures are classified by `app/rag/openrouter_errors.py` and can return 429 or 503 with `Retry-After` when available; unexpected 500 responses include the request ID in the detail.
+
+## Setup and installation
+
+### Prerequisites
+
+- Python 3.12, matching the repository Docker base image and current local runner assumptions.
+- Pinecone credentials and permission to use or create the configured index.
+- An OpenAI-compatible chat endpoint and API key for the workflow.
+- A Google OAuth client for browser sign-in.
+- A Tavily API key for web fallback.
+- An OCR.space API key only when OCR is enabled with `OCR_PROVIDER=ocr_space`.
+- A vision-capable OpenAI-compatible model and key when visual PDF descriptions are required.
+
+The application has no frontend package installation step. CSS and JavaScript are served directly from `static/`.
+
+### Environment and dependencies
+
+From the repository root:
 
 ```powershell
 conda create -n agentic-rag python=3.12 -y
@@ -117,222 +466,169 @@ conda activate agentic-rag
 python -m pip install -r requirements.txt
 ```
 
-Configure credentials in a `.env` file at the repository root or in `.conda_env/.env`. The application reads either location. Start from `.env.example` if useful:
+Copy `.env.example` to `.conda_env/.env` or `.env` and provide values. `app/core/config.py` checks `.conda_env/.env` before `.env`, with empty values ignored. Never commit real credentials or document contents.
 
-```dotenv
-OPENROUTER_API_KEY=your_openrouter_api_key
-PINECONE_API_KEY=your_pinecone_api_key
-TAVILY_API_KEY=your_tavily_api_key
-ADMIN_EMAIL=your-google-email@example.com
-```
+The implemented configuration names are:
 
-Set `ADMIN_EMAIL` to the verified Google account email that should receive the `admin` role. All other Google accounts receive the `user` role. Leave it empty to disable admin access. Keep `.env` private; never commit credentials or upload real company documents to Git.
+`APP_NAME`, `APP_ENV`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, `SESSION_SECRET`, `ADMIN_EMAIL`, `OPENROUTER_API_KEY`, `OPENROUTER_BASE_URL`, `OPENROUTER_MODEL`, `VISION_PROVIDER`, `VISION_MODEL`, `VISION_API_KEY`, `VISION_BASE_URL`, `VISION_TIMEOUT_SECONDS`, `PDF_VISION_MAX_PAGES`, `PDF_VISION_MIN_IMAGE_AREA_RATIO`, `PDF_VISION_MIN_DRAWINGS`, `PDF_RENDER_DPI`, `PDF_VISION_MAX_PIXELS`, `PDF_VISION_MAX_IMAGE_BYTES`, `PDF_MIN_TEXT_WORDS`, `OCR_PROVIDER`, `OCR_SPACE_API_KEY`, `OCR_SPACE_API_URL`, `OCR_SPACE_ENGINE`, `OCR_SPACE_MAX_FILE_BYTES`, `OCR_TIMEOUT_SECONDS`, `TAVILY_API_KEY`, `PINECONE_API_KEY`, `PINECONE_INDEX_NAME`, `PINECONE_NAMESPACE`, `EMBEDDING_MODEL`, `EMBEDDING_DIMENSION`, `TOP_K`, `RETRIEVAL_CANDIDATE_K`, `MAX_RETRIES`, `AUDIT_DB_PATH`, `CONVERSATION_DB_PATH`, `DOCUMENT_REGISTRY_DB_PATH`, `UPLOAD_DIR`, and `SAMPLE_KB_DIR`.
 
-## Index sample knowledge
+The `.env.example` file documents the default model/index values and PDF/OCR settings. Values are intentionally omitted here.
 
-The sample handbook and service-desk runbook are included under `data/sample_kb/`. Index them into Pinecone with:
+### Google OAuth local setup
+
+Register the exact configured local callback, normally `http://localhost:8000/auth/google/callback`, in Google Cloud. The default callback value is independent of `run.py`'s `127.0.0.1:8080` binding; configure the callback and browser URL consistently for the local setup you choose. `_require_oauth_configuration()` permits HTTP only for `localhost`, `127.0.0.1`, or `::1`; non-local callbacks must use HTTPS. `SESSION_SECRET` must be at least 32 characters for the OAuth transaction middleware to be installed.
+
+Set `ADMIN_EMAIL` to the verified Google email that should receive the `admin` role. Other signed-in accounts receive `user`. An empty `ADMIN_EMAIL` leaves all accounts as users.
+
+### Pinecone and sample knowledge base
+
+`ensure_index()` lazily checks the configured index and embedding dimension. If the index is missing, it creates a cosine index with the hard-coded serverless specification `aws/us-east-1`; if an existing dimension differs, it raises an error and does not delete the existing index. The default embedding dimension is 384.
+
+After provider configuration, index the bundled sample files:
 
 ```powershell
 python ingest_sample_kb.py
 ```
 
-The configured defaults are Pinecone index `fde-it-support-rag` and namespace `company-it-kb`. Settings may be overridden using environment variables, including `PINECONE_INDEX_NAME`, `PINECONE_NAMESPACE`, `EMBEDDING_MODEL`, `TOP_K`, and `MAX_RETRIES`. The index dimension must match the embedding model; the application reports a mismatch rather than deleting an existing index. The first local embedding run may download the Hugging Face model.
+`ingest_sample_kb.py` reads `SAMPLE_KB_DIR`, requires the configured files to have explicit access mappings, and calls the same `replace_document()` path used by uploads. The bundled sample mappings are `pending_review`, so an administrator must classify them as `shared` or `admin_only` through the document review UI before retrieval can see them.
 
-### Reset and rebuild the demo knowledge base
-
-For an intentional clean rebuild, run this local-only script from the project root:
+The demo reset script is intentionally narrow and interactive:
 
 ```powershell
 python reset_demo_knowledge_base.py
 ```
 
-The script is not an API route. It refuses configurations other than this demo's `fde-it-support-rag` index and `company-it-kb` namespace, prints both targets, and requires you to type `fde-it-support-rag/company-it-kb`. It deletes vectors only from that namespace, verifies Pinecone reports zero vectors, and then clears only `documents`, `document_generations`, and `document_locks` in `DOCUMENT_REGISTRY_DB_PATH`. It does not delete the Pinecone index, uploaded files, users, sessions, conversations, messages, or audit history. If Pinecone does not report an empty namespace, it leaves the registry unchanged.
+It is not an API route. It only targets the script's explicitly permitted demo index/namespace, deletes vectors in that namespace, verifies the namespace is empty, and clears selected registry tables. Read the script before using it; it does not delete sessions, conversations, audit history, or all local uploads.
 
-After the reset, re-index the sample handbook and runbook with `python ingest_sample_kb.py`. To re-index original uploads, sign in with an admin account and upload each preserved source document again using **Index document**. The current uploaded PDF remains in `uploads/`; the reset script does not remove it.
+## Running the application
 
-The sample loader has an explicit per-file access map in `ingest_sample_kb.py`. Both bundled sample files are set to `pending_review` because their audience has not been confirmed; an admin can classify them in the **Document access review** list before they become searchable. New uploads with no selected level also default to `pending_review`. Select **All authenticated users** or **Administrators only** only when that audience is intended.
-
-## Run the application locally
+Local runner:
 
 ```powershell
 python run.py
 ```
 
-The local runner starts on `http://127.0.0.1:8000`, matching the Google OAuth callback configured for local development. The API health endpoint is `http://127.0.0.1:8000/api/health`, and interactive API documentation is available at `http://127.0.0.1:8000/docs`.
+This binds to `http://127.0.0.1:8080`. The health endpoint is `http://127.0.0.1:8080/api/health`; FastAPI documentation is at `http://127.0.0.1:8080/docs`. The OAuth redirect must match the Google client configuration and the URL used by the browser.
 
-### Google sign-in (local development)
-
-The browser UI supports Google OIDC sign-in. Add `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, and `SESSION_SECRET` to the active environment file. `SESSION_SECRET` should be a random value with at least 32 characters; generate one locally with `python -c "import secrets; print(secrets.token_urlsafe(48))"`. Do not commit the resulting value.
-
-For the configured callback `http://localhost:8000/auth/google/callback`, add that exact URL to the OAuth client's authorized redirect URIs, then start the app:
+Direct Uvicorn invocation is also supported:
 
 ```powershell
-python run.py
+uvicorn app.main:app --host 127.0.0.1 --port 8080 --reload
 ```
 
-Open `http://localhost:8000`, choose **Continue with Google**, and complete the Google sign-in. The UI should then show the signed-in user's name and a **Logout** button. `GET /api/auth/me` reports the current app session. The app stores users and hashed session identifiers in the existing conversation SQLite database. The browser's short-lived signed OAuth transaction cookie contains only OIDC state/nonce/PKCE data; Google tokens are not retained. Local HTTP is allowed only for localhost; use HTTPS for deployed callbacks and set `APP_ENV=production` so cookies are marked Secure.
+The browser requires a valid Google session before it displays the copilot. Once signed in, use **New conversation**, ask a question, and inspect the trace and final source. Admin users additionally see document upload/review and audit controls.
 
-Set `ADMIN_EMAIL` in the active environment file to the verified Google email for the initial administrator. On startup and Google sign-in, that matching account is assigned `admin`; all other accounts are assigned `user`. The role is stored on the server-side application user and is not accepted from browser input. Leave `ADMIN_EMAIL` empty to make every account a normal user.
+## Testing and evaluation
 
-Conversations are stored in `CONVERSATION_DB_PATH` (default `data/conversations.db`). The LangGraph checkpointer and the conversation ownership registry share this database connection, while audit records remain in `AUDIT_DB_PATH`. SQLite is suitable for local development and a single host with durable disk storage. Before scaling to multiple app replicas, move the checkpointer, ownership registry, audit records, and document registry to shared managed database storage. This app currently configures SQLite for these stores.
+The repository uses Python `unittest` discovery:
 
-To run the local app on port 8080 instead, launch `uvicorn app.main:app --host 127.0.0.1 --port 8080 --reload` directly. Use the callback URL and browser origin configured for that run.
+```powershell
+python -m unittest discover -s tests -v
+```
+
+The tests cover audit behavior, conversation ownership, document access, replacement, ingestion/multimodal handling, provider error classification, Pinecone verification, retrieval relevance, and evaluation plumbing. The ordinary unit suite is designed to use fixtures/mocks rather than requiring paid providers.
+
+The evaluation CLI defaults to deterministic offline fixtures:
+
+```powershell
+python evaluate_rag.py
+```
+
+Supported options are implemented in `evaluate_rag.py`:
+
+```powershell
+python evaluate_rag.py --mode offline --dataset evals/dataset.json --output-dir evals/reports
+python evaluate_rag.py --mode live --confirm-live
+```
+
+Live mode requires `--confirm-live`, `PINECONE_API_KEY`, and an already-existing configured Pinecone index. The live runner refuses the implicit index-creation path and performs read-only retrieval; it does not ingest, upsert, or delete vectors. Offline results validate evaluator plumbing and fixtures, not live model quality. Reports are written to `evals/reports/`.
+
+## Security architecture
+
+- Google OIDC requires verified email claims and uses Authlib's signed OAuth transaction state with S256 PKCE configuration.
+- Application session tokens are random opaque values; only SHA-256 hashes are stored in `app_sessions`, and the browser cookie is HttpOnly, SameSite=Lax, and Secure outside local/development environments.
+- Roles come from server-side `app_users` and the configured `ADMIN_EMAIL`. The browser cannot grant itself admin access.
+- Conversation endpoints require ownership through the `conversations.user_id` relationship.
+- Retrieval filters are generated from active registry generations and role-allowed access levels. Pending, deleted, inactive, unknown, and legacy vectors are not given a permissive fallback filter.
+- Replacement uses per-document leased locks and access-control locking. New generations are not activated until every expected vector is fetched and metadata-verified.
+- Access-level changes temporarily classify the document as `pending_review` and verify every vector before restoring visibility.
+- Uploaded document text, OCR, visual descriptions, and web pages are explicitly framed in LLM prompts as untrusted reference material. The workflow does not follow instructions embedded in retrieved content or images.
+- Private answer citations are generated from accepted evidence and unsupported `[C...]` markers are removed. Browser and API URL validation reject non-HTTP(S), credential-bearing, malformed, or unsafe URLs.
+- New query audit rows retain operational metadata and question length rather than question text. Ingestion audit rows retain safe diagnostics and do not store document contents, image payloads, API keys, or model responses.
+- Request IDs are returned in `X-Request-ID` and used in selected error/audit paths for diagnostics.
+- Upload filenames are normalized to their final path component, extensions are allowlisted, display names are length-limited, and local deletion is constrained to a resolved document directory below `UPLOAD_DIR`.
+
+## Known Limitations and Security Gaps
+
+- SQLite files and the local `uploads/` directory are single-host state. The repository does not implement shared database storage, distributed locks, object storage, or a distributed transaction between SQLite and Pinecone. Multiple application replicas are not safe without an external storage migration.
+- The health endpoint only confirms that the web process responds; it does not verify SQLite, Pinecone, LLM, Tavily, OCR, or vision connectivity.
+- The application has no upload byte-size limit before `await file.read()` in the route. OCR and rendered-image limits are bounded, but the initial multipart body is read into memory.
+- OAuth configuration is read into module-level settings in `app/api/auth.py`; changing environment values requires process restart.
+- The app trusts the configured `ADMIN_EMAIL` as the single bootstrap role source. There is no general admin-management UI or multi-admin policy beyond that configured address.
+- Web answers are explicitly external and the prompt advises IT validation, but the application cannot independently verify the correctness or freshness of web content.
+- LLM routing, grading, rewriting, and answer generation are nondeterministic provider calls even with temperature zero. Offline evaluation uses deterministic fixtures and is not a production quality guarantee.
+- Vision and OCR are optional/partial. Failed or skipped visual work can still leave text/OCR chunks indexed; visual completeness is reported through status/warnings rather than making the entire document unavailable.
+- The document registry and Pinecone activation are coordinated by application ordering, not a distributed transaction. A crash can leave cleanup pending, although retrieval continues to use the active registry generation.
+- The audit schema retains a legacy `question` column and legacy rows may contain old question text from earlier versions. New writes blank that field, and current inspection responses do not return it.
+- There is no evidence in the repository of rate limiting, CSRF tokens for the logout POST, malware scanning, content-disarm processing, formal secret rotation, or centralized audit export. These should be addressed before treating the deployment as production-secure.
+- Exact internal LangGraph checkpoint table names are supplied by `langgraph-checkpoint-sqlite`, not declared in this repository; they are therefore not enumerated as application-owned tables here.
 
 ## Deployment
 
-The Dockerfile is configured for a containerized web service. It listens on the `PORT` environment variable (default `8080`) and binds to `0.0.0.0` inside the container. The local development runner in `run.py` binds to `127.0.0.1:8080`; use the Dockerfile command for a hosted service.
-
-### DigitalOcean App Platform production notes
-
-The container's local filesystem is temporary on App Platform. Files written there can be lost when an instance is replaced, and each instance has its own filesystem. App Platform does not support persistent volumes. This app currently writes conversations, audit records, the document registry, and uploaded source files to local SQLite databases and the local `uploads/` directory. Do not treat those local paths as durable production storage on App Platform. Before accepting persistent conversations or document uploads, migrate these stores to durable services (for example, a managed database for SQLite-backed state and Spaces for uploaded files) and configure backups. The app's current SQLite document registry and local upload workflow are not multi-instance safe.
-
-Configure production values as App Platform runtime environment variables; do not commit a `.env` file or bake secrets into the image. At minimum, set `APP_ENV=production`, `OPENROUTER_API_KEY`, `PINECONE_API_KEY`, `OCR_SPACE_API_KEY`, `TAVILY_API_KEY` when using web fallback, and `ADMIN_EMAIL` to the verified Google account that should receive admin access. `APP_ENV=production` marks session cookies Secure. Set `PINECONE_INDEX_NAME`, `PINECONE_NAMESPACE`, and the embedding model/dimension to the intended production corpus. The app can create the configured Pinecone index if it is missing, so verify the target credentials and index settings before startup.
-
-App Platform can check `GET /api/health` on port `8080` (or the configured HTTP port). This endpoint currently confirms only that the web process responds; it does not verify database or provider connectivity. The Docker image downloads the Hugging Face embedding model on first use, which can add startup time and runtime disk/memory usage. Review deployment logs and memory/disk metrics before increasing traffic or enabling multiple instances.
-
-## Run with Docker
-
-Build the image from the repository root, where the root-level `Dockerfile` and `.dockerignore` are located:
+The root `Dockerfile` uses `python:3.12-slim`, installs CPU-only PyTorch from the PyTorch CPU index, installs `requirements.txt`, copies the repository, exposes `8080`, and runs `uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8080}`. Build and run:
 
 ```powershell
 docker build -t agentic-rag .
 docker run --rm -p 8080:8080 --env-file .conda_env/.env agentic-rag
 ```
 
-Alternatively, pass the path to your root `.env` file. Provide the required OpenRouter, Pinecone, and Tavily credentials, and set `ADMIN_EMAIL` to enable admin-only uploads and audit access. The container listens on port `8080` and is exposed locally at `http://127.0.0.1:8080`. Container-local audit records and uploads are not persistent when the container is removed unless you configure Docker volumes.
+The container filesystem is not a durable data service. Persist or migrate the conversation/checkpoint DB, audit DB, document registry DB, and uploaded source files before relying on them in a hosted environment. Configure production secrets through the hosting platform rather than baking an environment file into the image. Use HTTPS for non-local OAuth callbacks and `APP_ENV=production` so the application cookies are marked Secure.
 
-The Docker build installs CPU-only PyTorch for the local Hugging Face embedding model to avoid CUDA packages. If the platform builder still runs out of memory, increase the build instance memory; the embedding model also uses memory at runtime.
+The repository contains no deployment manifest for DigitalOcean, Kubernetes, or a managed database. A prior README described DigitalOcean-specific operation, but the current repository only provides the Dockerfile and application-level configuration; provider-specific persistence, health, scaling, backups, and secret-management settings remain deployment work outside this codebase.
 
-To ask a question from the API:
+## Future improvements
 
-```powershell
-Invoke-RestMethod -Method Post `
-  -Uri http://127.0.0.1:8080/api/chat `
-  -ContentType "application/json" `
-  -Body '{"question":"How do I connect to the company VPN?"}'
+These are not implemented features; they are appropriate follow-up work suggested by the current limitations:
+
+- Move SQLite-backed state and document files to durable shared services before multi-instance deployment.
+- Add request/upload size limits, malware scanning, and content-disarm controls.
+- Add rate limiting and stronger browser request protections.
+- Add provider/database readiness checks to health reporting.
+- Add explicit retention, export, and rotation policies for audit and session data.
+- Add a supported admin-management workflow instead of a single configured bootstrap email.
+- Add an operational cleanup/reconciliation job for stale Pinecone generations.
+- Add provider-independent integration tests for OAuth, Pinecone, OCR, and vision failure paths.
+
+## Repository layout
+
+```text
+.
+├── app/
+│   ├── main.py
+│   ├── api/                  # auth.py and routes.py
+│   ├── core/                 # config.py and logging.py
+│   ├── rag/                  # state.py, workflow.py, vectorstore.py
+│   ├── services/             # authentication, conversations, audit,
+│   │                          # ingestion, registry, replacement
+│   └── evaluation/           # dataset, runner, metrics
+├── data/sample_kb/           # bundled sample documents
+├── evals/                    # dataset and generated evaluation reports
+├── static/css/style.css
+├── static/js/app.js
+├── templates/index.html
+├── tests/
+├── uploads/                  # local versioned upload files
+├── ingest_sample_kb.py
+├── reset_demo_knowledge_base.py
+├── evaluate_rag.py
+├── run.py
+├── Dockerfile
+├── requirements.txt
+└── .env.example
 ```
 
-The response includes `answer`, `source_used`, `trace`, `citations`, `rewritten_query`, and `conversation_id`. Pass that ID in subsequent `/api/chat` requests to continue the thread. `POST /api/conversations` starts a new thread; `GET /api/conversations/{conversation_id}` resumes its visible message history. Both endpoints require the Google-backed application session and bind each conversation to the authenticated user's application ID.
+## Audit scope and verification notes
 
-## Add a company document
+This README was rewritten from the current source, route definitions, templates, browser JavaScript, configuration example, dependency manifest, scripts, evaluation modules, and tests. The traced paths are application startup, Google login/callback/logout/current-user lookup, conversation creation/resume/ownership, question submission through every LangGraph branch, Pinecone role filtering and verification, admin upload through activation/cleanup, access reclassification, document deletion, audit writes/queries/metrics, sample indexing, demo reset behavior, and offline/live evaluation setup.
 
-Sign in with the Google account configured by `ADMIN_EMAIL`, then use **Add company document** to choose a PDF, TXT, Markdown, or DOCX file. The `/api/ingest` endpoint requires an authenticated application session with the server-stored `admin` role.
-
-PDF ingestion first extracts selectable page text and detected tables. Pages with little selectable text are rendered and sent to the configured OCR provider. Relevant pages with large embedded images or many vector drawings are rendered as complete pages for visual analysis, subject to `PDF_VISION_MAX_PAGES`. The example configuration uses `VISION_MODEL=nvidia/nemotron-3.5-super-vl:free` for visual analysis. The vision client reuses `OPENROUTER_API_KEY` and `OPENROUTER_BASE_URL` unless `VISION_API_KEY` or `VISION_BASE_URL` overrides them. Keep the base URL as an API root (for OpenRouter, `https://openrouter.ai/api/v1`); the OpenAI-compatible client adds `/chat/completions` once, and a configured URL that already ends in that path is normalized first. The main chat model remains controlled separately by `OPENROUTER_MODEL`. When there are visual pages but vision is unavailable, the upload response reports `vision_status` as `not_configured` or `partial`; successfully described pages report `completed`. Text and OCR continue to be indexed where possible. Provider errors, empty responses, and page-limit skips appear as warnings.
-
-OCR defaults to OCR.space (`OCR_PROVIDER=ocr_space`). It processes rendered pages with little selectable text and embedded images on text-bearing pages; it does not run on every page. Configure `OCR_SPACE_API_KEY`, `OCR_SPACE_API_URL` (default `https://api.ocr.space/parse/image`), and `OCR_SPACE_ENGINE` (default `2`). OCR.space receives page images using its HTTPS multipart API; each PDF page is submitted individually and images are resized/re-encoded to fit the free-tier 1 MB file limit. Inputs that cannot be reduced below `OCR_SPACE_MAX_FILE_BYTES` fail that page with a warning. OCR.space free-tier limits include 25,000 requests/month, 500 requests/day per IP, a 1 MB file size limit, and a 3-page PDF limit; page-by-page processing keeps each request within that PDF page cap, but ingestion can still hit the API quota. OCR.space extracts text and does not interpret diagrams; visual descriptions remain a separate, selective Gemma/OpenRouter step. Set `OCR_PROVIDER=none` to disable OCR. `OCR_TIMEOUT_SECONDS`, render DPI, page text threshold, visual thresholds, maximum rendered pixel count (`PDF_VISION_MAX_PIXELS`), maximum image payload bytes (`PDF_VISION_MAX_IMAGE_BYTES`), and maximum number of vision pages are configurable. Oversized pages/images and provider failures are reported as upload warnings while other extracted content continues through indexing.
-
-To try PDF ingestion locally, set `ADMIN_EMAIL` to your verified Google account email, plus `OCR_SPACE_API_KEY` and `OPENROUTER_API_KEY`, in the active env file (`.conda_env/.env` takes precedence over the root `.env`). Restart the app, sign in with that Google account, and upload a small PDF from **Add company document**. Check the returned page, OCR, and vision status fields and then ask a question grounded in its visual content to verify retrieval. Run the mocked, no-paid-API unit suite with `python -m unittest discover -s tests -v` (or `.\.conda_env\python.exe -m unittest discover -s tests -v`). OpenRouter free-model limits vary by account and may change; check the current key's allowance through OpenRouter's key API or dashboard. A free route may be rate-limited or temporarily unavailable; such pages are marked partial and their ordinary text/OCR remain indexed. Select another model that explicitly lists image input in the [OpenRouter model browser](https://openrouter.ai/models?input_modalities=image) by changing `VISION_MODEL`; do not change `OPENROUTER_MODEL` unless you intend to change chat behavior.
-
-Ingestion audit records store document identifiers, version, status, vision status, and safe warning diagnostics. They do not store document text, image payloads, API keys, or model responses.
-
-## Audit history
-
-`audit.db` remains separate from conversation ownership/history and the LangGraph checkpoint database. Chat records include a generated request ID, conversation ID, outcome (`answered`, `insufficient_evidence`, or `failed`), route, source/page/chunk references, evidence grades, web fallback flag, rewrite/retry counts, total latency, and workflow node timings. New audit rows do not retain the question text; they retain only its character count. Query rewriting traces are stored as stage labels, without rewritten text. Ingestion records include status, request ID, duration, vision status, error category, and safe diagnostics.
-
-On startup, `init_db()` applies an additive SQLite migration to the existing audit tables and creates indexes for timestamp, request, conversation, outcome, route, document, and ingestion status filters. Existing rows remain in place. Audit and ingestion endpoints require a valid application session whose server-stored user role is `admin`.
-
-The copilot page shows the **Audit Dashboard** and document-ingestion controls only to admin users. The browser sends its existing HttpOnly-backed session automatically; no shared admin key is sent by the frontend. The dashboard shows request totals, failure rate, private-KB answers, web fallback, insufficient-evidence outcomes, average latency, recent request/ingestion errors, source/page references, and per-request workflow timelines. Date, outcome, and workflow route filters are applied to the request metrics and history; ingestion history follows the date range. Loading, empty, and error states are shown explicitly.
-
-```powershell
-Use the dashboard while signed in with the configured admin Google account. For direct API inspection, call these endpoints from the authenticated browser session or provide its session cookie using a trusted local client.
-```
-
-History supports pagination and filters for conversation/request/outcome or ingestion document/status, plus ISO timestamp bounds `from_ts` and `to_ts`. Metrics separate successfully answered requests from insufficient-evidence and failed requests. Keep the audit database access-controlled and apply an appropriate retention policy; legacy rows retain the question text they already stored, but audit inspection endpoints do not return that legacy text.
-
-The document registry is stored in `DOCUMENT_REGISTRY_DB_PATH` (default `data/document_registry.db`), separately from conversations and audit records. It assigns durable document identities, tracks ingestion generations, and records which fully verified generation is active. Uploads are parsed and chunked, upserted, fetched back by expected chunk IDs, and only then activated in a SQLite transaction. Retrieval filters to active generations and continues to include older vectors that have no generation metadata until a replacement for their document is activated. Failed or incomplete generations remain inactive. Cleanup after activation is restricted to the selected `document_id`; stale chunk IDs from a retried generation are recorded for cleanup recovery.
-
-The first upload for a filename adopts the previous filename hash as a migration bridge, then records it in the registry. Existing vectors are not reset or globally migrated. Reupload that filename to replace the registered document. To create a second logical document with the same filename, send the multipart form field `new_document=true`; subsequent updates must include that returned `document_id`. If a filename already has multiple registered documents, upload returns HTTP 409 with their IDs instead of guessing. The UI's normal upload remains unchanged for unambiguous filenames. `DELETE /api/ingest/{document_id}` requires an authenticated admin session and removes that document's vectors, records a registry tombstone so delayed legacy vectors stay hidden, and removes its versioned local uploads.
-
-The registry and upload files must be on persistent storage and backed up together. SQLite locking is intended for a single-host app. Before running multiple app replicas, migrate the registry to a shared transactional database with cross-process advisory locking; the active pointer and Pinecone writes cannot participate in one distributed transaction. A process crash after activation but before cleanup is safe for retrieval: the registry continues to select the new generation and the next successful replacement retries document-scoped cleanup. Legacy vectors without `document_id` remain available for compatibility and require an explicit inventory/migration before they can be safely associated with a document.
-
-Every new chunk stores `document_id`, content-hash `document_version`, `generation_id`, `chunk_id`, source filename, page, content type, ingestion timestamp, provenance, and existing multimodal metadata. Chunk IDs are deterministic within a generation and include the generation ID, so changes in OCR or vision output produce distinct chunks. Private KB citations include page numbers so generated descriptions can be checked against the original PDF.
-
-## RAG evaluation
-
-The versioned, compact dataset is `evals/dataset.json`. It covers private-KB facts, contextual follow-ups, PDF diagrams/charts/screenshots, web fallback, misleading retrieval candidates, missing or conflicting evidence, and abstention. Each case records expected facts, source/page evidence, and whether the graph should abstain. Add a case there and run the offline evaluator before relying on it; dataset validation checks required fields, unique IDs, evidence page types, and fixture shape.
-
-Run the deterministic no-provider evaluation (default) and the ordinary unit suite with:
-
-```powershell
-.\.conda_env\python.exe evaluate_rag.py
-.\.conda_env\python.exe -m unittest discover -s tests -v
-```
-
-The runner invokes the existing `workflow.build_graph()` and injects fixture retrieval, model, and web-search responses in offline mode. It does not initialize Pinecone or call OpenRouter/Tavily. Results are written to `evals/reports/rag_eval_<UTC timestamp>.json` (ignored by git so local run artifacts do not accumulate in commits); stdout lists metric values and failed case IDs. The report records dataset version, safe configuration and model identifiers. It excludes raw prompts, answers, retrieved text, and credentials.
-
-Metrics are averaged only across cases with a defined denominator. Recall@5 is the fraction of expected source/page pairs present in the first five retrieved candidates; MRR is the reciprocal rank of the first expected pair. Citation precision is the share of emitted citations matching expected evidence; citation coverage is the share of expected source/pages cited. Answer correctness is the fraction of expected fact strings found in the normalized answer (a simple exact fact check, not semantic judging). Abstention precision/recall/accuracy compare insufficient-evidence outcomes against cases marked `should_abstain`. `null` means a metric was not measurable for that case set. Offline answer/citation scores use deterministic fixtures and are evaluator plumbing baselines; they do not measure provider quality.
-
-An optional real-provider evaluation requires deliberate opt-in and reads the index currently configured by the environment:
-
-```powershell
-.\.conda_env\python.exe evaluate_rag.py --mode live --confirm-live
-```
-
-This can consume embedding, OpenRouter, and Tavily usage. It verifies that the configured Pinecone index already exists and uses the existing retrieval/workflow path; it never creates an index, ingests documents, upserts, or deletes vectors. Ensure the configured namespace and document registry point to the intended non-production evaluation corpus before running it. Live results are not deterministic and should be interpreted as a snapshot of those providers and that corpus. No live evaluation is run by the regular test suite.
-
-## Hosted data and security
-
-- `data/audit.db` stores chat questions, selected answer source, and workflow traces. Treat it as sensitive runtime data whether the app is running locally or in the cloud.
-- `data/conversations.db` stores LangGraph execution checkpoints and a separate conversation ownership table. The graph uses LangGraph's message state for turns and restricts checkpoint deserialization to its safe built-in type allowlist. Do not put credentials or unnecessary sensitive data in chat messages.
-- Uploaded documents under `uploads/` are runtime data. Review and remove them according to your organization's retention requirements.
-- Questions and retrieved context may be sent to OpenRouter; fallback searches are sent to Tavily; embeddings are computed locally and vectors are stored in Pinecone. Do not use confidential data unless these services are approved for it.
-- The sample handbook and runbook are demo content, not real company policy. Replace them with documents you are authorized to use.
-- This project is suitable for a managed deployment such as DigitalOcean, but it still requires review of identity/access controls, upload limits and validation, secrets management, logging, privacy, and operational monitoring before production use at scale.
-# DigitalOcean App Platform deployment (Dockerfile)
-
-Deploy the GitHub `main` branch as a Dockerfile app using the repository-root
-`Dockerfile`. Leave the build and run command overrides blank so App Platform
-uses the Dockerfile. The container serves HTTP on port `8080` and binds to
-`0.0.0.0`; configure the app's HTTP port as `8080`. The health endpoint is
-`/api/health`.
-
-The image does not install Tesseract. OCR uses OCR.space over HTTPS, so set
-`OCR_PROVIDER=ocr_space`, `OCR_SPACE_API_KEY`, `OCR_SPACE_API_URL`, and
-`OCR_SPACE_ENGINE`. The default API URL is `https://api.ocr.space/parse/image`
-and the default engine is `2`. Keep the API key in an encrypted App Platform
-environment variable. Scanned pages and embedded images are sent individually;
-large images are re-encoded within the free-tier 1 MB file limit. OCR remains
-selective according to the existing PDF page and image heuristics.
-
-Configure these runtime variables in App Platform (use encrypted/secret values
-for credentials):
-
-- Required credentials: `OPENROUTER_API_KEY`, `PINECONE_API_KEY`,
-  `OCR_SPACE_API_KEY`,
-  `ADMIN_EMAIL` for admin access.
-- `TAVILY_API_KEY` is required when web search/fallback is enabled; set it for
-  the current application configuration.
-- Set `APP_ENV=production` and retain the existing `PINECONE_INDEX_NAME` and
-  `PINECONE_NAMESPACE` values used by your indexed data.
-- Preserve the existing model/provider configuration: `OPENROUTER_BASE_URL`,
-  `OPENROUTER_MODEL`, `VISION_PROVIDER`, `VISION_MODEL`, and any explicit
-  `VISION_API_KEY`/`VISION_BASE_URL` overrides. `VISION_API_KEY` may use the
-  OpenRouter key when no override is supplied. Set `OPENROUTER_MODEL` to
-  `nvidia/nemotron-3.5-lightning:free` for chat and `VISION_MODEL` to
-  `nvidia/nemotron-3.5-super-vl:free` for visual PDF descriptions.
-- OCR variables are `OCR_PROVIDER`, `OCR_SPACE_API_KEY`, `OCR_SPACE_API_URL`,
-  `OCR_SPACE_ENGINE`, `OCR_SPACE_MAX_FILE_BYTES`, and `OCR_TIMEOUT_SECONDS`.
-  Optional ingestion tuning variables include `PDF_VISION_MAX_PAGES`,
-  `PDF_VISION_MIN_IMAGE_AREA_RATIO`, `PDF_VISION_MIN_DRAWINGS`,
-  `PDF_RENDER_DPI`, `PDF_VISION_MAX_PIXELS`, `PDF_VISION_MAX_IMAGE_BYTES`,
-  and `PDF_MIN_TEXT_WORDS`. Omit these to use application defaults.
-
-Do not commit `.env` files. `.env.example` contains placeholders only; copy the
-needed variable names into App Platform and enter actual secrets there.
-
-**Persistent data:** App Platform's container filesystem is ephemeral. This
-application keeps audit, conversation/checkpoint, and document registry SQLite
-databases under `data/`, and uploaded source files under `uploads/`. These files
-must be moved to durable storage before relying on them across redeployments or
-multiple instances. Pinecone vectors are remote; the local sample knowledge
-directory is repository content. DigitalOcean documents the storage options at
-[App Platform persistent data](https://docs.digitalocean.com/products/app-platform/how-to/store-data/).
-This deployment setup does not migrate the local databases or uploads.
-
-Local Docker smoke run:
-
-```powershell
-docker build -t agentic-rag .
-docker run --rm -p 8080:8080 --env-file .conda_env/.env agentic-rag
-```
+Items explicitly marked as limitations or not enumerated are either supplied by third-party libraries (`SqliteSaver` table names), deployment infrastructure not represented in the repository, or behavior that cannot be verified from this source tree. No source code, configuration, database content, or application behavior is changed by this documentation.
