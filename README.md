@@ -6,6 +6,24 @@ Administrators can upload PDF, TXT, Markdown, and DOCX documents. PDF ingestion 
 
 The repository contains the application code, browser assets, sample knowledge-base files, unit tests, and a deterministic/offline RAG evaluation harness. It does not contain a separate frontend build system or a queue worker.
 
+## Table of contents
+
+- [Project objectives](#project-objectives)
+- [High-level architecture](#high-level-architecture)
+- [Database Architecture & SQL Schema Documentation](#database-architecture--sql-schema-documentation)
+  - [Database inventory](#database-inventory)
+  - [Overall database architecture](#overall-database-architecture)
+  - [conversations.db](#conversationsdb)
+  - [audit.db](#auditdb)
+  - [document_registry.db](#document_registrydb)
+  - [How the Database Layer Works](#how-the-database-layer-works)
+  - [Database security](#database-security)
+  - [Initialization, inspection, backup, and restore](#initialization-inspection-backup-and-restore)
+- [API reference](#api-reference)
+- [Setup and installation](#setup-and-installation)
+- [Security architecture](#security-architecture)
+- [Known Limitations and Security Gaps](#known-limitations-and-security-gaps)
+
 ## Project objectives
 
 - Prefer answers grounded in the private company knowledge base.
@@ -415,6 +433,422 @@ The registry is the source of truth for which generation is searchable. For role
 The upload route reads the multipart body, validates supported suffixes and fields, computes a SHA-256 content version, and saves the source under `UPLOAD_DIR/document_id/version.ext`. `ingest_file()` creates base metadata, parses the file, adds page/content-type/provenance metadata, and returns an `IngestionResult`. PDF pages use selectable text and PyMuPDF table extraction first; low-text pages and embedded image text can be rendered for OCR; visual candidates can be rendered for the configured vision model. TXT/MD use `TextLoader`; DOCX paragraphs and tables use `python-docx`.
 
 `chunk_documents()` uses `RecursiveCharacterTextSplitter(chunk_size=900, chunk_overlap=120, add_start_index=True)`. It adds `page_number` where applicable and creates a SHA-256 chunk ID from document identity, version, generation, page/content metadata, offsets, provenance, and chunk content. `vectorstore._validate_chunk_metadata()` requires lifecycle and source metadata before any vector is indexed. `upsert_generation_documents()` confirms returned IDs and repeatedly fetches vectors in batches until every expected vector is visible or the 60-second verification deadline expires.
+
+## Database Architecture & SQL Schema Documentation
+
+This section is derived from the SQLite initialization code, additive migrations, connection setup, LangGraph checkpoint setup, and the schema objects present in the repository's three database files. The database files are application state and are not reproduced here; no user rows, tokens, credentials, or document contents are included.
+
+### Database inventory
+
+| Database | Default path | Owner | Responsibility |
+| --- | --- | --- | --- |
+| conversations.db | data/conversations.db (CONVERSATION_DB_PATH) | AuthenticationStore, conversations.py, and langgraph-checkpoint-sqlite | Google identity records, hashed application sessions, conversation ownership, and LangGraph checkpoints/writes |
+| audit.db | data/audit.db (AUDIT_DB_PATH) | audit.py | Query and ingestion operational audit metadata |
+| document_registry.db | data/document_registry.db (DOCUMENT_REGISTRY_DB_PATH) | DocumentRegistry | Logical document identity, version/generation lifecycle, active-generation selection, access classification, tombstones, and ingestion locks |
+
+No other .db, .sqlite, or .sqlite3 files are present in the repository. Pinecone is a separate third-party vector database; document chunks and embeddings are not stored in these SQLite files.
+
+### Overall database architecture
+
+~~~mermaid
+flowchart LR
+    User[User browser] --> API[FastAPI backend]
+    API --> Auth[Google OIDC and auth dependencies]
+    Auth --> Google[Google OIDC]
+    Auth --> Conv[(conversations.db)]
+    API --> Conversation[Conversation management]
+    Conversation --> Conv
+    Conv --> Checkpoints[LangGraph SqliteSaver\ncheckpoints and writes]
+    API --> Ingest[Admin document ingestion]
+    Ingest --> Registry[(document_registry.db)]
+    Ingest --> Pine[(Pinecone)]
+    Ingest --> Audit[(audit.db)]
+    API --> Audit
+    Retrieval[Retrieval authorization] --> Registry
+    Retrieval --> Pine
+    Graph[LangGraph workflow] --> Retrieval
+    Graph --> Checkpoints
+    Graph --> Audit
+    API --> Graph
+    Graph --> LLM[OpenAI-compatible LLM]
+    Graph --> Web[Tavily fallback]
+~~~
+
+The backend is the only component that accesses SQLite. document_registry.db determines which document generation and access level may be queried; Pinecone stores the corresponding chunk vectors and metadata. The registry and Pinecone update are coordinated by application ordering and verification, not by a distributed transaction.
+
+### conversations.db
+
+Purpose: authentication identity, server-side application sessions, conversation ownership, and LangGraph state persistence. The same SQLite connection is opened during FastAPI lifespan, passed to SqliteSaver, and closed during shutdown. AuthenticationStore opens short-lived connections to the same file with foreign keys enabled.
+
+#### Application-owned tables
+
+The following is the effective application schema. conversations.py can add user_id to an older table with ALTER TABLE; the canonical current definition is shown here.
+
+~~~sql
+CREATE TABLE IF NOT EXISTS app_users (
+    id TEXT PRIMARY KEY,
+    google_sub TEXT NOT NULL UNIQUE,
+    email TEXT NOT NULL,
+    name TEXT NOT NULL,
+    picture TEXT,
+    role TEXT NOT NULL DEFAULT 'user',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS app_sessions (
+    session_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS conversations (
+    thread_id TEXT PRIMARY KEY,
+    owner_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    user_id TEXT REFERENCES app_users(id)
+);
+~~~
+
+Constraints and indexes:
+
+- app_users.id, app_sessions.session_hash, and conversations.thread_id are primary keys.
+- app_users.google_sub is unique. There is no database UNIQUE constraint on email; the Google subject is the stable identity key.
+- app_sessions.user_id and conversations.user_id reference app_users(id). Deleting a user cascades to that user's sessions. The conversation foreign key has no declared ON DELETE action.
+- app_users.role defaults to user; no SQL CHECK constraint constrains role values. The application assigns admin only for the configured ADMIN_EMAIL.
+- Indexes: app_sessions_expiry_idx ON app_sessions(expires_at), app_sessions_user_idx ON app_sessions(user_id), conversations_user_idx ON conversations(user_id), and the retained compatibility index conversations_owner_idx ON conversations(owner_hash).
+- owner_hash is a legacy, non-authoritative column. Current authorization uses user_id; existing anonymous rows are not assigned an owner during migration.
+
+#### LangGraph-managed tables
+
+SqliteSaver.setup() from the pinned langgraph-checkpoint-sqlite dependency creates these tables in the same file. They are third-party-managed rather than declared in this repository, so future package versions may change them. The schema observed in the checked-in database is:
+
+~~~sql
+CREATE TABLE checkpoints (
+    thread_id TEXT NOT NULL,
+    checkpoint_ns TEXT NOT NULL DEFAULT '',
+    checkpoint_id TEXT NOT NULL,
+    parent_checkpoint_id TEXT,
+    type TEXT,
+    checkpoint BLOB,
+    metadata BLOB,
+    PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id)
+);
+
+CREATE TABLE writes (
+    thread_id TEXT NOT NULL,
+    checkpoint_ns TEXT NOT NULL DEFAULT '',
+    checkpoint_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    task_path TEXT NOT NULL DEFAULT '',
+    idx INTEGER NOT NULL,
+    channel TEXT NOT NULL,
+    type TEXT,
+    value BLOB,
+    PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id, task_id, idx)
+);
+~~~
+
+No additional LangGraph foreign keys, secondary indexes, or triggers were present in the inspected schema. The application uses configurable.thread_id to associate graph state with the ownership row in conversations.
+
+#### Entity relationship diagram
+
+~~~mermaid
+erDiagram
+    APP_USERS {
+        TEXT id PK
+        TEXT google_sub UK
+        TEXT email
+        TEXT name
+        TEXT picture
+        TEXT role
+        TEXT created_at
+    }
+    APP_SESSIONS {
+        TEXT session_hash PK
+        TEXT user_id FK
+        TEXT created_at
+        TEXT expires_at
+    }
+    CONVERSATIONS {
+        TEXT thread_id PK
+        TEXT owner_hash
+        TEXT created_at
+        TEXT user_id FK
+    }
+    CHECKPOINTS {
+        TEXT thread_id PK
+        TEXT checkpoint_ns PK
+        TEXT checkpoint_id PK
+        TEXT parent_checkpoint_id
+        BLOB checkpoint
+        BLOB metadata
+    }
+    WRITES {
+        TEXT thread_id PK
+        TEXT checkpoint_ns PK
+        TEXT checkpoint_id PK
+        TEXT task_id PK
+        INTEGER idx PK
+        TEXT channel
+        BLOB value
+    }
+    APP_USERS ||--o{ APP_SESSIONS : owns
+    APP_USERS ||--o{ CONVERSATIONS : owns
+    CONVERSATIONS ||..o{ CHECKPOINTS : "same thread_id (application association)"
+    CHECKPOINTS ||..o{ WRITES : "same checkpoint key (package association)"
+~~~
+
+The dashed relationships are intentional: LangGraph tables do not declare foreign keys to conversations, and conversations.thread_id is not a database foreign key to checkpoints.thread_id.
+
+### audit.db
+
+Purpose: operational reporting for chat requests and document ingestion. Audit rows are written independently from the conversation and registry transactions. There are no foreign keys to the other SQLite files; conversation_id and document_id are logical correlation values across database files.
+
+#### Effective schema
+
+audit.py creates the base tables and adds later columns with ALTER TABLE when they are missing. The following combines the source-defined base columns and all current additive columns into the effective schema:
+
+~~~sql
+CREATE TABLE IF NOT EXISTS query_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    question TEXT NOT NULL,
+    source_used TEXT NOT NULL,
+    trace_json TEXT NOT NULL,
+    request_id TEXT,
+    conversation_id TEXT,
+    outcome TEXT,
+    selected_route TEXT,
+    retrieval_json TEXT NOT NULL DEFAULT '[]',
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    web_fallback INTEGER NOT NULL DEFAULT 0,
+    query_rewrite_count INTEGER NOT NULL DEFAULT 0,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    latency_ms REAL,
+    stage_timings_json TEXT NOT NULL DEFAULT '{}',
+    error_category TEXT,
+    diagnostics_json TEXT NOT NULL DEFAULT '[]',
+    question_chars INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS ingestion_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    document_id TEXT NOT NULL,
+    source_filename TEXT NOT NULL,
+    document_version TEXT NOT NULL,
+    status TEXT NOT NULL,
+    vision_status TEXT NOT NULL,
+    diagnostics_json TEXT NOT NULL,
+    request_id TEXT,
+    latency_ms REAL,
+    error_category TEXT
+);
+~~~
+
+question is retained for backward-compatible legacy rows, but current write_audit() inserts an empty string and stores only question_chars. JSON columns are text serialized by the application. web_fallback is stored as SQLite integer 0/1.
+
+Indexes:
+
+~~~sql
+CREATE INDEX IF NOT EXISTS idx_query_created_at ON query_audit(created_at);
+CREATE INDEX IF NOT EXISTS idx_query_request_id ON query_audit(request_id);
+CREATE INDEX IF NOT EXISTS idx_query_conversation_id ON query_audit(conversation_id);
+CREATE INDEX IF NOT EXISTS idx_query_outcome ON query_audit(outcome);
+CREATE INDEX IF NOT EXISTS idx_query_selected_route ON query_audit(selected_route);
+CREATE INDEX IF NOT EXISTS idx_ingestion_created_at ON ingestion_audit(created_at);
+CREATE INDEX IF NOT EXISTS idx_ingestion_request_id ON ingestion_audit(request_id);
+CREATE INDEX IF NOT EXISTS idx_ingestion_document_id ON ingestion_audit(document_id);
+CREATE INDEX IF NOT EXISTS idx_ingestion_status ON ingestion_audit(status);
+~~~
+
+There are no declared foreign keys, UNIQUE constraints, CHECK constraints, or triggers in the audit schema. sqlite_sequence is SQLite's internal sequence table for the two AUTOINCREMENT keys.
+
+#### Entity relationship diagram
+
+~~~mermaid
+erDiagram
+    QUERY_AUDIT {
+        INTEGER id PK
+        TEXT created_at
+        TEXT question
+        TEXT source_used
+        TEXT trace_json
+        TEXT request_id
+        TEXT conversation_id
+        TEXT outcome
+        TEXT selected_route
+        TEXT retrieval_json
+        TEXT evidence_json
+        INTEGER web_fallback
+        INTEGER query_rewrite_count
+        INTEGER retry_count
+        REAL latency_ms
+        TEXT stage_timings_json
+        TEXT error_category
+        TEXT diagnostics_json
+        INTEGER question_chars
+    }
+    INGESTION_AUDIT {
+        INTEGER id PK
+        TEXT created_at
+        TEXT document_id
+        TEXT source_filename
+        TEXT document_version
+        TEXT status
+        TEXT vision_status
+        TEXT diagnostics_json
+        TEXT request_id
+        REAL latency_ms
+        TEXT error_category
+    }
+~~~
+
+The two audit tables are intentionally independent. conversation_id and document_id are correlation fields, not SQL foreign keys.
+
+### document_registry.db
+
+Purpose: durable document lifecycle and retrieval authorization metadata. It records a logical document, its content generations, the generation currently eligible for retrieval, its access classification, deletion state, and a local lease used to serialize replacement work.
+
+#### Complete source-defined schema
+
+~~~sql
+CREATE TABLE IF NOT EXISTS documents (
+    document_id TEXT PRIMARY KEY,
+    source_filename TEXT NOT NULL,
+    display_name TEXT,
+    filename_key TEXT NOT NULL,
+    active_generation_id TEXT,
+    active_version TEXT,
+    access_level TEXT NOT NULL DEFAULT 'pending_review'
+        CHECK(access_level IN ('shared','admin_only','pending_review')),
+    deleted INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS documents_filename_idx
+    ON documents(filename_key);
+
+CREATE TABLE IF NOT EXISTS document_generations (
+    generation_id TEXT PRIMARY KEY,
+    document_id TEXT NOT NULL REFERENCES documents(document_id),
+    document_version TEXT NOT NULL,
+    status TEXT NOT NULL,
+    expected_chunk_ids TEXT NOT NULL DEFAULT '[]',
+    stale_chunk_ids TEXT NOT NULL DEFAULT '[]',
+    warnings TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS generations_document_idx
+    ON document_generations(document_id, created_at);
+
+CREATE TABLE IF NOT EXISTS document_locks (
+    document_id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    expires_at REAL NOT NULL
+);
+~~~
+
+The DocumentRegistry connection enables PRAGMA foreign_keys = ON. document_generations.document_id therefore references documents.document_id; there is no declared foreign key from documents.active_generation_id back to document_generations.generation_id, and document_locks.document_id is not declared as a foreign key.
+
+The constructor contains additive compatibility migrations for stale_chunk_ids, display_name, access_level, and deleted. Existing older files may therefore have a different physical column order and may lack the original table-level CHECK constraint because SQLite does not retrofit constraints through ALTER TABLE ADD COLUMN. New databases created from the current source receive the access_level check shown above. The application still normalizes invalid or missing legacy access levels to pending_review.
+
+#### Entity relationship diagram
+
+~~~mermaid
+erDiagram
+    DOCUMENTS {
+        TEXT document_id PK
+        TEXT source_filename
+        TEXT display_name
+        TEXT filename_key
+        TEXT active_generation_id
+        TEXT active_version
+        TEXT access_level
+        INTEGER deleted
+        TEXT created_at
+        TEXT updated_at
+    }
+    DOCUMENT_GENERATIONS {
+        TEXT generation_id PK
+        TEXT document_id FK
+        TEXT document_version
+        TEXT status
+        TEXT expected_chunk_ids
+        TEXT stale_chunk_ids
+        TEXT warnings
+        TEXT created_at
+        TEXT updated_at
+    }
+    DOCUMENT_LOCKS {
+        TEXT document_id PK
+        TEXT owner
+        REAL expires_at
+    }
+    DOCUMENTS ||--o{ DOCUMENT_GENERATIONS : has
+~~~
+
+documents.active_generation_id points to a generation by application invariant, but is not a declared SQL foreign key. document_locks is a keyed lease table, not a relational child table.
+
+### How the Database Layer Works
+
+1. **User registration and Google OAuth authentication.** Google OIDC returns verified claims. AuthenticationStore.create_or_update_user() upserts app_users, uses google_sub as the unique identity, and derives role from the configured ADMIN_EMAIL. Google access tokens are not stored in SQLite. The short-lived OAuth transaction cookie is separate from the database.
+2. **Session creation and validation.** A successful login generates an opaque random token. Only its SHA-256 hash is stored in app_sessions; the raw value is an HttpOnly copilot_session cookie. Each protected request hashes the cookie, joins app_sessions to app_users, and checks expires_at. Expired sessions are removed during session creation; logout deletes the matching row.
+3. **Conversation creation and message persistence.** POST /api/conversations inserts an owned UUID into conversations. POST /api/chat verifies that a supplied thread belongs to the authenticated user_id. Human and AI messages are persisted as part of LangGraph state in checkpoints/writes through SqliteSaver; read_messages() projects those checkpoint messages for the conversation endpoint.
+4. **Document ingestion and audit logging.** An admin upload is parsed, chunked, and sent to Pinecone. The API writes an ingestion_audit row with document identity, version, status, vision status, safe diagnostics, request ID, latency, and error category. It does not store document contents.
+5. **Document registration and metadata storage.** DocumentRegistry resolves a logical document in documents, creates a document_generations row for each content version, tracks expected and stale chunk IDs as JSON text, and records warnings and lifecycle timestamps. Source files remain under UPLOAD_DIR; vectors remain in Pinecone.
+6. **Document access-control validation.** Access levels are shared, admin_only, or pending_review. Replacement and reclassification temporarily fail closed through pending_review, verify/update Pinecone metadata, and only then activate or restore the target classification. deleted is a registry tombstone.
+7. **Retrieval authorization before Pinecone access.** The graph asks the registry for an active-generation filter. user retrieval permits only active shared generations; admin retrieval permits active shared and admin_only generations. Pending, deleted, inactive, unknown, and legacy vectors without an exact active registry match are excluded before the Pinecone query.
+8. **Conversation and LangGraph checkpoint persistence.** SqliteSaver uses the conversation database and configurable.thread_id to checkpoint graph state. The ownership row in conversations is application-owned and separate from the package-managed checkpoint tables. Query outcomes and timings are independently recorded in audit.db.
+
+### Database security
+
+Implemented protections:
+
+- User ownership is enforced server-side with app_sessions plus conversations.user_id; the legacy owner_hash is not used for current authorization.
+- Session tokens are random, opaque, hashed at rest, expiry-checked, and removed on logout. Cookies are HttpOnly, SameSite=Lax, and Secure outside local/development environments.
+- Admin routes require the stored admin role, which is assigned from the configured email; browser input cannot grant admin access.
+- Retrieval filters are derived from registry state and role, and Pinecone vectors are fetched/metadata-verified before activation.
+- Registry and authentication SQL uses SQLite parameter binding for values. Audit schema migration identifiers are internal constants; SQLite file paths come from configuration.
+- Audit writes avoid new question text and document contents. Diagnostics are intentionally bounded/safe, and API error logging uses exception types rather than secrets.
+- OAuth requires verified Google email claims, validates redirect URI rules, and configures PKCE S256 through Authlib.
+
+Not implemented and therefore not claimed: database encryption at rest, file-system ACL management, centralized secret rotation, rate limiting, malware scanning, a distributed transaction between SQLite and Pinecone, or safe multi-replica coordination. Deployment must protect the database and uploads/ paths at the host/container level.
+
+### Initialization, inspection, backup, and restore
+
+Initialization is automatic, not migration-tool driven:
+
+- FastAPI lifespan calls audit.init_db(), which creates the audit tables, adds missing audit columns, and creates indexes.
+- open_conversation_store() creates/migrates conversations; AuthenticationStore.initialize() creates app_users and app_sessions; SqliteSaver.setup() creates checkpoint tables.
+- Constructing DocumentRegistry creates its tables/indexes and applies its additive compatibility migrations.
+- There is no Alembic directory, versioned migration table, or standalone database migration command in this repository. reset_demo_knowledge_base.py is a narrow, interactive demo reset and is not a general SQLite reset.
+
+Inspect schema metadata without selecting application rows:
+
+~~~powershell
+sqlite3 data/conversations.db ".schema"
+sqlite3 data/audit.db ".schema"
+sqlite3 data/document_registry.db ".schema"
+~~~
+
+If the SQLite CLI is unavailable, the equivalent read-only Python inspection is:
+
+~~~powershell
+python -c "import sqlite3; c=sqlite3.connect('data/audit.db'); print(c.execute(\"SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type,name\").fetchall())"
+~~~
+
+Use SQLite's online backup API for a consistent backup while the application is running:
+
+~~~powershell
+python -c "import sqlite3; src=sqlite3.connect('data/conversations.db'); dst=sqlite3.connect('backup/conversations.db'); src.backup(dst); dst.close(); src.close()"
+~~~
+
+Repeat for audit.db and document_registry.db, or stop the application and copy all three files together. Keep the files and uploads/ version directory as one backup set; Pinecone vectors are external and require their own provider-level backup/rebuild strategy. To restore, stop the application, replace the target files with verified backups, ensure the configured parent directories exist, and restart so the idempotent initialization checks run. Do not restore over a live connection.
 
 ## API reference
 
